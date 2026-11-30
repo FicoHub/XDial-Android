@@ -1,0 +1,53 @@
+name: Publish release
+
+# Run only after the owner has approved this release. The tag workflow
+# (release.yml) leaves a verified draft; this promotes it from main's scripts
+# and waits for saymiao/xdial-updates to serve it. Its follow.yml polls rarely
+# in practice, so whoever dispatches this also dispatches that repository's
+# follow.yml (or publish.yml) once the release is public; see updates.md.
+# Rerunning is safe: a public release is reused.
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Approved tag to publish (vX.Y.Z or vX.Y.Z-beta.N)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: macos-15
+    timeout-minutes: 75
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # make publish verifies the tag against the remote branches itself and
+      # must run from main's scripts for both channels (see updates.md).
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+
+      # release-contract.sh verify-archive reads the helper's build info with go.
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Publish the release and wait for the update feed
+        run: |
+          case "$RELEASE_TAG" in
+            *-beta*) channel=beta ;;
+            *) channel=stable ;;
+          esac
+          make publish \
+            RELEASE_TAG="$RELEASE_TAG" \
+            RELEASE_CHANNEL="$channel" \
+            RELEASE_PAGES=follow

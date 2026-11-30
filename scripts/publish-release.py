@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Promote a verified release and deploy its Pages update feed.
 
-release.yml runs this after building the draft, with --pages follow: it makes
-the release public with the workflow's own token, and the update repository's
-follow workflow, which polls public XDial releases, deploys the feed. An
+publish-release.yml runs this, once the owner has approved the draft that
+release.yml built, with --pages follow: it makes the release public with the
+workflow's own token, and the update repository's follow workflow deploys the
+feed (dispatch it then; its schedule runs only every few hours in practice). An
 operator can run it on a Mac with their `gh` login, where --pages dispatch (the
 default) starts the update repository's publish.yml directly. No
 cross-repository credential is copied into Actions or the application.
