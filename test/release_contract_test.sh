@@ -826,10 +826,25 @@ grep -Fq 'scripts/publish-release.py --channel "stable" --pages "dispatch" "v2.3
 grep -Fq 'scripts/publish-release.py --channel "stable" --pages "dispatch" --beta-followup "withdraw" "v2.3.5"' \
     <<<"$(publish_plan RELEASE_TAG=v2.3.5 RELEASE_BETA_FOLLOWUP=withdraw)" \
     || fail "publish does not pass RELEASE_BETA_FOLLOWUP"
-# release.yml publishes with follow: the update repository deploys the feed itself.
+# publish-release.yml publishes with follow: the update repository deploys the feed itself.
 grep -Fq 'scripts/publish-release.py --channel "beta" --pages "follow" --pages-timeout "120" "v2.4.0-beta.1"' \
     <<<"$(publish_plan RELEASE_CHANNEL=beta RELEASE_TAG=v2.4.0-beta.1 RELEASE_PAGES=follow RELEASE_PAGES_TIMEOUT=120)" \
     || fail "publish does not pass RELEASE_PAGES and RELEASE_PAGES_TIMEOUT"
+
+# A tag only builds a draft; going public waits for the owner's approval and a
+# manual dispatch of publish-release.yml (see docs/agent/updates.md).
+release_workflow="$repository_root/.github/workflows/release.yml"
+publish_workflow="$repository_root/.github/workflows/publish-release.yml"
+! grep -Ev '^ *#' "$release_workflow" | grep -Eq 'make publish|publish-release\.py|gh release edit|--draft=false' \
+    || fail "release.yml must not make a release public"
+grep -Eq '^ +--draft \\$' "$release_workflow" \
+    || fail "release.yml must create the release as a draft"
+[ "$(sed -n '/^on:/,/^[a-z]/p' "$publish_workflow" | grep -E '^  [a-z_]+:' | tr -d ' :')" = workflow_dispatch ] \
+    || fail "publish-release.yml must run only on manual dispatch"
+grep -Fq 'RELEASE_TAG: ${{ inputs.release_tag }}' "$publish_workflow" \
+    || fail "publish-release.yml must publish the dispatched release_tag"
+grep -Fq 'RELEASE_TAG="$RELEASE_TAG"' "$publish_workflow" \
+    || fail "publish-release.yml must pass RELEASE_TAG to make publish"
 
 # XDialReleaseTag is how clients recognize an installed beta: beta requires the
 # exact tag, stable also accepts an empty key. Private configuration is
