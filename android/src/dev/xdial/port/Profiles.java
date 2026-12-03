@@ -357,7 +357,7 @@ final class Profiles {
     if (!exitDirect && (targets.isEmpty() || (targets.size() == 1 && targets.contains(exit)))) {
       // Rules that send traffic to the exit anyway change nothing; only direct ones are worth naming.
       if (direct.isEmpty()) return "全部走" + exit;
-      String what = direct.size() == 1 ? direct.iterator().next() : direct.size() + " 条规则";
+      String what = direct.size() <= 3 ? String.join("、", direct) : direct.size() + " 条规则";
       return what + "直连，" + rest;
     }
     if (!proxied.isEmpty()) {

@@ -32,6 +32,11 @@ rm -rf "$BUILD/assets" && cp -R android/assets "$BUILD/assets"
 if [[ "${PUBLIC:-0}" != 1 && -f PrivateConfig/android/company-profile.json ]]; then
  cp PrivateConfig/android/company-profile.json "$BUILD/assets/company-profile.json"
  echo "bundled PrivateConfig/android/company-profile.json"
+ # Rule sets the profile downloads; the app seeds its cold cache with them (see android_rule_seed.go).
+ if compgen -G "PrivateConfig/android/rule-sets/*" > /dev/null; then
+  mkdir -p "$BUILD/assets/rule-sets" && cp PrivateConfig/android/rule-sets/* "$BUILD/assets/rule-sets/"
+  echo "bundled PrivateConfig/android/rule-sets"
+ fi
 fi
 "$SDK_TOOLS/aapt2" link -o "$BUILD/unsigned.apk" -I "$ANDROID_JAR" --manifest android/AndroidManifest.xml --java "$BUILD/generated" -A "$BUILD/assets" "$BUILD/resources.zip"
 find android/src "$BUILD/generated" -name '*.java' > "$BUILD/java-sources.txt"
@@ -51,7 +56,9 @@ if [[ ! -f "$KEYDIR/xdial-port.jks" ]]; then
 fi
 VERSION="$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' android/AndroidManifest.xml)"
 mkdir -p deliverables
-NAME="XDial-Android-$VERSION$([[ "${PUBLIC:-0}" == 1 ]] && echo -public).apk"
+# Plain if: a failing [[ ]] inside $(...) would end the script under set -e.
+if [[ "${PUBLIC:-0}" == 1 ]]; then SUFFIX=-public; else SUFFIX=; fi
+NAME="XDial-Android-$VERSION$SUFFIX.apk"
 APK="$ROOT/deliverables/$NAME"
 "$SDK_TOOLS/apksigner" sign --v4-signing-enabled false --ks "$KEYDIR/xdial-port.jks" --ks-key-alias xdial-port --ks-pass "file:$KEYDIR/password" --out "$APK" "$BUILD/aligned.apk"
 "$SDK_TOOLS/apksigner" verify --verbose --print-certs "$APK" > build/android-evidence/apk-signature.txt

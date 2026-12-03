@@ -24,6 +24,11 @@ func (l *Libbox) AndroidStartProfile(profileJSON, basePath string) error {
 			return fmt.Errorf("Android cannot apply macOS application rules")
 		}
 	}
+	// Rule sets bundled in the APK stand in for a cold cache, so the first connection does not
+	// depend on downloading them outside the tunnel.
+	if err = seedBundledNERuleSets(profileJSON, basePath); err != nil {
+		return err
+	}
 	generated, err := GenerateNEConfig(profileJSON, "", basePath)
 	if err != nil {
 		return err

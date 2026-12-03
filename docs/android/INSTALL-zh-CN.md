@@ -1,6 +1,6 @@
 # XDial Android 安装与使用
 
-这是基于 XDial v0.9.1 源码制作的 **非官方 Android 测试移植版**。需要 Android 8.0 或更高版本，支持 ARM64、ARMv7 手机。不含 VPN 账号、节点或订阅。
+这是基于 XDial v0.9.12 源码制作的 **非官方 Android 测试移植版**。需要 Android 8.0 或更高版本，支持 ARM64、ARMv7 手机。不含 VPN 账号、节点或订阅。
 
 ## 安装 / 升级
 

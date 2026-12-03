@@ -1,13 +1,11 @@
 # Android 源码移植构建
 
-这是 XDial v0.9.1 的独立 Android 测试移植，包名 `dev.xdial.port`，不是上游官方发行。
-源码基线为标签 `v0.9.1` 对应的提交 `9672ecc26cca5db6dd9f77a06561e62788c1993b`。
-2026-10-09 核验时，远程 main 与该提交相同。标签是 annotated tag，标签对象 SHA
-`2daa00870f3059dfe2500f3b4c400229c342aacb` 与提交 SHA 不同。
-
-上游发布 ZIP 是 macOS 的 `XDial.app`，其 SHA-256 为
-`30655048ec3757d46e749b7a27d7d8c06a539df13b21acaebdda74aa5e0cbf20`，已与 release 的校验文件比对。
-未执行归档中的任何 macOS 二进制。
+这是 XDial 的独立 Android 测试移植，包名 `dev.xdial.port`，不是上游官方发行。
+当前源码基线为上游标签 `v0.9.12`（提交 `b66ccf52484582834d30a1ecf7e7157d96cbc6c6`），由最初基于 `v0.9.1`（提交 `9672ecc26cca5db6dd9f77a06561e62788c1993b`）的移植合并上游而来。Android 版本号跟随上游基线（0.9.12 = versionCode 91200）。
+2026-12-03 合并时，上游远程 main 与 `v0.9.12` 提交相同（annotated tag 对象 SHA
+`ca7b1eb5130ffe9ddaae72f90e167be2d0714f39`）。合并无冲突：移植对上游代码只增改 `core/libbox` 的 Android 平台文件、
+`core/engine/sslcon.go` 与 sslcon 补丁，上游 v0.9.1→v0.9.12 未改动这些文件。上游 Release 只提供 macOS 的 `XDial.app`，
+未执行其中任何二进制。
 
 ## 架构
 
@@ -99,8 +97,8 @@ go run -tags with_gvisor,with_utls ./test/android/endpoint
 python3 scripts/android/verify-emulator.py
 ```
 
-测试端点仅监听 Mac 的 `127.0.0.1:18080`（HTTP）、`127.0.0.1:18081`（UDP）、`127.0.0.1:18388`（Shadowsocks），不会创建宿主 TUN、改代理或改 DNS/路由。
-Shadowsocks 服务端仅把模拟器的 `10.0.2.2:18080/18081` 映射到这些回环端点，拒绝其他目的地。
+测试端点仅监听 Mac 的 `127.0.0.1:18480`（HTTP）、`127.0.0.1:18481`（UDP）、`127.0.0.1:18388`（Shadowsocks），不会创建宿主 TUN、改代理或改 DNS/路由。
+Shadowsocks 服务端仅把模拟器的 `10.0.2.2:18480/18481` 映射到这些回环端点，拒绝其他目的地。
 测试 App 的 UID 与 XDial 不同；因此 HTTP、UDP、DNS 测试真实经过 VPN，不是从被排除的 XDial 自身进程发起。
 FixtureRunner 是独立、同签名的测试 APK，仅用于注入公开的假凭据。交付 APK 不包含它。
 

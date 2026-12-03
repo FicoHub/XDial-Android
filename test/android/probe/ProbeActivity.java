@@ -26,7 +26,7 @@ public final class ProbeActivity extends Activity {
                     byte[] payload = "XDIAL_UDP_ECHO".getBytes("UTF-8");
                     socket.send(
                         new DatagramPacket(
-                            payload, payload.length, InetAddress.getByName("10.0.2.2"), 18081));
+                            payload, payload.length, InetAddress.getByName("10.0.2.2"), 18481));
                     DatagramPacket reply = new DatagramPacket(new byte[256], 256);
                     socket.receive(reply);
                     result = "UDP_OK " + new String(reply.getData(), 0, reply.getLength(), "UTF-8");

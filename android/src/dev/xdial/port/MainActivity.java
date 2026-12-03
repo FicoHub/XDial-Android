@@ -28,7 +28,14 @@ import libbox.Libbox;
 import org.json.*;
 
 public final class MainActivity extends Activity {
-  static final String VERSION = "0.9.2";
+  /** versionName from the installed APK, so the label always matches what is installed. */
+  String version() {
+    try {
+      return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+    } catch (Exception e) {
+      return "";
+    }
+  }
   private static final int REQ_VPN = 10, REQ_IMPORT = 20, REQ_EXPORT = 21, REQ_LOC = 40, REQ_BG = 41;
   private static final String[] SS_METHODS = {
     "aes-128-gcm",
@@ -373,9 +380,11 @@ public final class MainActivity extends Activity {
     if (start == null) return;
     if (prefs().getBoolean("bundled_default_applied", false)) {
       followBundledNames(start);
+      followBundledRules(start);
       return;
     }
     prefs().edit().putBoolean("bundled_names_v2", true).apply();
+    prefs().edit().putBoolean("bundled_rules_v3", true).apply();
     prefs().edit().putBoolean("bundled_default_applied", true).apply();
     JSONObject cur = profileObj();
     if (!Profiles.ssidRules(cur).isEmpty()) return;
@@ -435,6 +444,84 @@ public final class MainActivity extends Activity {
       if (!changed) return;
       saveProfile(p.toString());
       render();
+    } catch (Exception ignored) {
+    }
+  }
+
+  /**
+   * 0.9.12 follows the company's newer starting profile: in its start scenario, the local network,
+   * Chinese sites and Chinese IPs go direct and everything else goes through the company VPN.
+   * Applies that once to a saved profile whose start scenario still has only the earlier bundled
+   * rules (whatever exit was chosen), keeping the account, other lines and Wi-Fi scenarios.
+   * A start scenario edited beyond that is left alone.
+   */
+  void followBundledRules(String start) {
+    if (prefs().getBoolean("bundled_rules_v3", false)) return;
+    prefs().edit().putBoolean("bundled_rules_v3", true).apply();
+    try {
+      JSONObject p = profileObj(), b = new JSONObject(start);
+      JSONObject want = Profiles.activeScenario(b);
+      JSONObject have = want == null ? null : Profiles.scenario(p, want.optString("id"));
+      JSONArray wantBind = want == null ? null : want.optJSONArray("bindings");
+      if (have == null || wantBind == null) return;
+      // Bundle line id -> saved line id: direct stays direct, a VPN line maps by server host.
+      java.util.HashMap<String, String> lineMap = new java.util.HashMap<>();
+      lineMap.put("direct", "direct");
+      JSONArray bl = b.getJSONArray("lines"), pl = p.optJSONArray("lines");
+      for (int i = 0; i < bl.length(); i++) {
+        JSONObject l = bl.getJSONObject(i);
+        if (!l.optString("type").equals("vpn")) continue;
+        for (int j = 0; pl != null && j < pl.length(); j++) {
+          JSONObject o = pl.getJSONObject(j);
+          if (o.optString("type").equals("vpn") && host(o.optString("vpn_server")).equals(host(l.optString("vpn_server")))) {
+            lineMap.put(l.optString("id"), o.optString("id"));
+            break;
+          }
+        }
+      }
+      JSONArray haveBind = have.optJSONArray("bindings");
+      int n = haveBind == null ? 0 : haveBind.length();
+      if (n >= wantBind.length()) return; // nothing new, or already edited further
+      for (int i = 0; i < wantBind.length(); i++) {
+        JSONObject w = wantBind.getJSONObject(i);
+        String mapped = lineMap.get(w.optString("line_id"));
+        if (mapped == null) return; // the company VPN line was removed; leave the profile alone
+        if (i < n) {
+          JSONObject h = haveBind.getJSONObject(i);
+          if (!h.optString("rule_set_id").equals(w.optString("rule_set_id"))
+              || !h.optString("line_id").equals(mapped)) return;
+        }
+      }
+      String exit = lineMap.get(want.optString("default_line_id", "direct"));
+      if (exit == null) return;
+      JSONArray rules = p.optJSONArray("rule_sets");
+      if (rules == null) p.put("rule_sets", rules = new JSONArray());
+      JSONArray next = new JSONArray();
+      for (int i = 0; i < wantBind.length(); i++) {
+        JSONObject w = wantBind.getJSONObject(i);
+        String id = w.optString("rule_set_id");
+        if (Profiles.ruleSet(p, id) == null) {
+          JSONObject r = Profiles.ruleSet(b, id);
+          if (r == null) return;
+          r = new JSONObject(r.toString());
+          String fetch = r.optString("fetch_line_id");
+          if (!fetch.isEmpty()) {
+            if (lineMap.containsKey(fetch)) r.put("fetch_line_id", lineMap.get(fetch));
+            else r.remove("fetch_line_id");
+          }
+          rules.put(r);
+        }
+        next.put(new JSONObject().put("rule_set_id", id).put("line_id", lineMap.get(w.optString("line_id"))));
+      }
+      have.put("bindings", next);
+      have.put("default_line_id", exit);
+      have.remove("default_subscription_id");
+      saveProfile(p.toString());
+      render();
+      String msg = "「" + have.optString("name") + "」：" + Profiles.routeText(p, have) + "。用户名、密码和 Wi-Fi 设置都保留。";
+      if (XDialVpnService.active)
+        ui.dialog("已换成公司最新规则", msg + "重新连接后生效。", true, btn("稍后", PLAIN, null), btn("重新连接", PRIMARY, this::reconnect));
+      else ui.dialog("已换成公司最新规则", msg, true, btn("好", PLAIN, null));
     } catch (Exception ignored) {
     }
   }
@@ -559,7 +646,7 @@ public final class MainActivity extends Activity {
     ui.pill(acts, "导出", this::exportFile);
     ui.pill(acts, "诊断", () -> open(this::diagnosticsPage));
     page.addView(acts, ui.margins(-1, -2, 0, 16, 0, 0));
-    TextView ver = ui.text(VERSION + " · 非官方 Android 移植", 12, ui.chevron);
+    TextView ver = ui.text(version() + " · 非官方 Android 移植", 12, ui.chevron);
     ver.setGravity(Gravity.CENTER);
     ver.setPadding(0, ui.dp(18), 0, 0);
     page.addView(ver);
@@ -1941,7 +2028,7 @@ public final class MainActivity extends Activity {
     ui.kv(g, "线路", null, lineText);
     if (since > 0) ui.kv(g, "连接于", null, sinceText);
     ui.kv(g, "保持常连", null, keepText);
-    ui.kv(g, "版本", null, VERSION);
+    ui.kv(g, "版本", null, version());
 
     String raw = XDialVpnService.safeError;
     ui.groupHeader(page, "最近一次错误");
@@ -1959,7 +2046,7 @@ public final class MainActivity extends Activity {
     }
     ui.note(page, "错误信息可能包含服务器地址，分享前请检查。");
     String report =
-        "XDial " + VERSION + "\n状态：" + state + "\n运行场景：" + scenario + "\n当前网络：" + network
+        "XDial " + version() + "\n状态：" + state + "\n运行场景：" + scenario + "\n当前网络：" + network
             + "\n线路：" + lineText + "\n连接于：" + sinceText + "\n保持常连：" + keepText
             + "\n错误：" + (raw.isEmpty() ? "无" : raw);
     action(
@@ -1987,7 +2074,7 @@ public final class MainActivity extends Activity {
     TextView name = ui.bold(ui.text("XDial", 22, ui.text));
     name.setGravity(Gravity.CENTER);
     page.addView(name);
-    TextView ver = ui.text(VERSION + " · 非官方 Android 移植", 13, ui.secondary);
+    TextView ver = ui.text(version() + " · 非官方 Android 移植", 13, ui.secondary);
     ver.setGravity(Gravity.CENTER);
     ver.setPadding(0, ui.dp(4), 0, 0);
     page.addView(ver);

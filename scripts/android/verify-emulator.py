@@ -91,7 +91,7 @@ def fixture(profile):
 def probe(path=None,dns=None,udp=False):
     adb('shell','am','force-stop','dev.xdial.probe')
     args=['shell','am','start','-n','dev.xdial.probe/.ProbeActivity']
-    args+=['-e','dns',dns] if dns else (['--ez','udp','true'] if udp else ['-e','url','http://10.0.2.2:18080/'+path])
+    args+=['-e','dns',dns] if dns else (['--ez','udp','true'] if udp else ['-e','url','http://10.0.2.2:18480/'+path])
     adb(*args)
     for _ in range(10):
         for n in ui().iter('node'):

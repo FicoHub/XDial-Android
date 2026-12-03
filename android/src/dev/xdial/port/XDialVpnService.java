@@ -186,6 +186,7 @@ public final class XDialVpnService extends VpnService {
             }
           });
       if (cancelled.get()) throw new Fatal("已取消");
+      unpackBundledRuleSets();
       engine.androidStartProfile(profile, getFilesDir().getAbsolutePath());
       if (cancelled.get()) throw new Fatal("已取消");
       attempt = 0;
@@ -630,5 +631,49 @@ public final class XDialVpnService extends VpnService {
         });
     worker.shutdown();
     super.onDestroy();
+  }
+
+  /**
+   * Copies the rule sets shipped in the APK (assets/rule-sets/) next to the core's cache. The core
+   * uses one only when its cache has no valid copy of that rule, so the first connection does not
+   * have to download it outside the tunnel. Rewritten when the APK carries a different file.
+   */
+  private void unpackBundledRuleSets() {
+    String[] names;
+    try {
+      names = getAssets().list("rule-sets");
+    } catch (java.io.IOException e) {
+      return;
+    }
+    if (names == null || names.length == 0) return;
+    java.io.File dir = new java.io.File(getFilesDir(), "bundled-rule-sets");
+    if (!dir.isDirectory() && !dir.mkdirs()) return;
+    for (String name : names) {
+      try (java.io.InputStream in = getAssets().open("rule-sets/" + name)) {
+        java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+        byte[] b = new byte[16384];
+        for (int n; (n = in.read(b)) > 0; ) buf.write(b, 0, n);
+        byte[] data = buf.toByteArray();
+        java.io.File out = new java.io.File(dir, name);
+        if (out.length() == data.length && Arrays.equals(readFile(out), data)) continue;
+        java.io.File tmp = new java.io.File(dir, name + ".tmp");
+        try (java.io.FileOutputStream o = new java.io.FileOutputStream(tmp)) {
+          o.write(data);
+        }
+        if (!tmp.renameTo(out)) tmp.delete();
+      } catch (java.io.IOException ignored) {
+      }
+    }
+  }
+
+  private static byte[] readFile(java.io.File f) {
+    try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+      byte[] data = new byte[(int) f.length()];
+      int off = 0;
+      for (int n; off < data.length && (n = in.read(data, off, data.length - off)) > 0; ) off += n;
+      return data;
+    } catch (java.io.IOException e) {
+      return new byte[0];
+    }
   }
 }
