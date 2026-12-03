@@ -328,6 +328,16 @@ final class Profiles {
     return new java.util.ArrayList<>(out);
   }
 
+  /** Joins two pieces, with a space where Latin letters or digits meet Chinese ("国内 IP 直连"). */
+  static String cat(String a, String b) {
+    if (a.isEmpty() || b.isEmpty()) return a + b;
+    char x = a.charAt(a.length() - 1), y = b.charAt(0);
+    boolean xl = x < 128 && Character.isLetterOrDigit(x), yl = y < 128 && Character.isLetterOrDigit(y);
+    boolean xc = Character.UnicodeScript.of(x) == Character.UnicodeScript.HAN;
+    boolean yc = Character.UnicodeScript.of(y) == Character.UnicodeScript.HAN;
+    return (xl && yc) || (xc && yl) ? a + " " + b : a + b;
+  }
+
   /** One sentence on where traffic goes, e.g. "公司内网走公司 VPN，其余直连". */
   static String routeText(JSONObject p, JSONObject s) {
     if (s == null) return "全部直连";
@@ -353,22 +363,22 @@ final class Profiles {
           targets.add(lineName(p, lineId));
         }
       }
-    String rest = exitDirect ? "其余直连" : "其余走" + exit;
+    String rest = exitDirect ? "其余直连" : cat("其余走", exit);
     if (!exitDirect && (targets.isEmpty() || (targets.size() == 1 && targets.contains(exit)))) {
       // Rules that send traffic to the exit anyway change nothing; only direct ones are worth naming.
-      if (direct.isEmpty()) return "全部走" + exit;
+      if (direct.isEmpty()) return cat("全部走", exit);
       String what = direct.size() <= 3 ? String.join("、", direct) : direct.size() + " 条规则";
-      return what + "直连，" + rest;
+      return cat(what, "直连，") + rest;
     }
     if (!proxied.isEmpty()) {
       String what = proxied.size() == 1 ? proxied.iterator().next() : proxied.size() + " 条规则";
-      return what + "走" + String.join("、", targets) + "，" + rest;
+      return cat(cat(what, "走"), String.join("、", targets)) + "，" + rest;
     }
     if (!direct.isEmpty() && !exitDirect) {
       String what = direct.size() == 1 ? direct.iterator().next() : direct.size() + " 条规则";
-      return what + "直连，" + rest;
+      return cat(what, "直连，") + rest;
     }
-    return exitDirect ? "全部直连" : "全部走" + exit;
+    return exitDirect ? "全部直连" : cat("全部走", exit);
   }
 
   /** A VPN line some scenario uses whose username or password is still empty; null when none. */
