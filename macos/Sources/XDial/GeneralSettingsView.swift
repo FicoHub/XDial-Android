@@ -1,9 +1,7 @@
 import AppKit
 import SwiftUI
 
-private enum GeneralSettingsSection: CaseIterable, Hashable {
-    case startup, appearance, system, about
-
+private extension GeneralSettingsSection {
     @MainActor func title(_ state: AppState) -> String {
         switch self {
         case .startup: return state.tr("启动与连接", "Startup & Connection")
@@ -23,11 +21,24 @@ private enum GeneralSettingsSection: CaseIterable, Hashable {
     }
 }
 
+private struct AppUpdateCheckerKey: EnvironmentKey {
+    static let defaultValue: AppUpdateChecker? = nil
+}
+
+extension EnvironmentValues {
+    /// Absent in offline layout previews, which must not start an updater.
+    var appUpdateChecker: AppUpdateChecker? {
+        get { self[AppUpdateCheckerKey.self] }
+        set { self[AppUpdateCheckerKey.self] = newValue }
+    }
+}
+
 /// Application preferences share the configuration window and do not change the selected source.
 struct GeneralSettingsView: View {
     @EnvironmentObject private var state: AppState
     @Environment(\.openWindow) private var openWindow
-    @State private var section: GeneralSettingsSection = .startup
+    @Environment(\.appUpdateChecker) private var updater
+    private var section: GeneralSettingsSection { state.editorPosition.generalSection }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -37,7 +48,7 @@ struct GeneralSettingsView: View {
                     .padding(.horizontal, 10)
                     .padding(.bottom, 12)
                 ForEach(GeneralSettingsSection.allCases, id: \.self) { item in
-                    Button { section = item } label: {
+                    Button { state.editorPosition.generalSection = item } label: {
                         Label(item.title(state), systemImage: item.symbol)
                             .font(.system(size: 12, weight: .medium))
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -94,6 +105,8 @@ struct GeneralSettingsView: View {
                     "Connect to the last used Scenario on the next launch. Changing this option does not connect now."
                 ))
             }
+            Divider()
+            LocalSOCKSShareSettings(share: state.localSOCKSShare)
             Divider()
             note(state.tr(
                 "意外断线后会尝试恢复连接；手动断开后不会自动恢复。",
@@ -169,8 +182,8 @@ struct GeneralSettingsView: View {
             Divider()
             HStack(alignment: .top, spacing: 12) {
                 note(state.tr(
-                    "配置和凭据加密保存，与其他版本的数据独立。",
-                    "Configurations and credentials are encrypted and stored separately from other editions."
+                    "配置和凭据加密保存，本机各版本共用同一份配置。",
+                    "Configurations and credentials are encrypted and shared by every edition on this Mac."
                 ))
                 Spacer(minLength: 0)
                 Button(state.tr("卸载…", "Uninstall…"), role: .destructive) {
@@ -192,11 +205,15 @@ struct GeneralSettingsView: View {
                     openWindow(id: "update")
                     NSApp.activate(ignoringOtherApps: true)
                 }
+                if let updater {
+                    Divider()
+                    AppUpdateChannelSettings(updater: updater)
+                }
             } else {
                 Text(state.tr("独立开发版 · 手动更新", "Independent build · Manual updates"))
                 note(state.tr(
-                    "使用同一 Next 通道的安装包升级。",
-                    "Upgrade using an installation package from the same Next channel."
+                    "从源码重新构建 Debug 并覆盖安装来升级，不接收正式版更新。",
+                    "Upgrade by rebuilding Debug from source and reinstalling; release updates are not received."
                 ))
             }
         }
@@ -227,9 +244,221 @@ struct GeneralSettingsView: View {
         }
     }
 
+    /// A beta shows its tag; stable and development builds show v<short version>.
     private var appVersionText: String {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let hasVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") is String
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
-        return "v\(version) · build \(build)"
+        let tag = hasVersion ? InstalledRelease.current().displayTag : "v?"
+        return "\(tag) · build \(build)"
+    }
+}
+
+/// Beta is the same app published earlier; the switch only adds beta.json to
+/// the feeds read. Turning it off never downgrades.
+private struct AppUpdateChannelSettings: View {
+    @EnvironmentObject private var state: AppState
+    @ObservedObject var updater: AppUpdateChecker
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(
+                state.tr("接收 beta 版本", "Receive beta versions"),
+                isOn: Binding(
+                    get: { updater.receivesBetaUpdates },
+                    set: { updater.setReceivesBetaUpdates($0) }
+                )
+            )
+            .toggleStyle(.switch)
+            .disabled(!updater.canChangeChannel)
+            note(state.tr(
+                "beta 与正式版是同一个 App，只是更早发布。开启后立即检查一次。关闭不会降级：已安装的 beta 继续接收这条线的修复，正式版追上后自动回到正式版。",
+                "Beta is the same app, released earlier. Turning this on checks right away. Turning it off never downgrades: an installed beta keeps receiving fixes on its line and returns to the stable release once stable catches up."
+            ))
+            if let status {
+                note(status)
+            }
+        }
+    }
+
+    private var status: String? {
+        if !updater.canChangeChannel {
+            return state.tr(
+                "正在检查或安装更新，完成后才能切换。",
+                "An update check or installation is in progress; switch after it finishes."
+            )
+        }
+        let installed = updater.installedRelease
+        guard installed.isBeta, !updater.receivesBetaUpdates,
+              let tag = installed.tag else {
+            return nil
+        }
+        return state.tr(
+            "当前是 \(tag)，正式版 v\(tag.version) 发布后自动回到正式版。",
+            "This is \(tag); it returns to stable when v\(tag.version) is released."
+        )
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// 连接方式与本机 SOCKS5：接管系统时端口是可选的附加入口；仅 SOCKS5 时端口是唯一入口，
+/// 系统流量不经过 XDial。
+private struct LocalSOCKSShareSettings: View {
+    @EnvironmentObject private var state: AppState
+    @ObservedObject var share: LocalSOCKSShareController
+    @State private var portInvalid = false
+
+    private var proxyOnly: Bool { share.ingressMode == .localSOCKS }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(state.tr("连接方式", "Connection mode"))
+                Spacer()
+                Picker(state.tr("连接方式", "Connection mode"), selection: $share.ingressMode) {
+                    Text(state.tr("接管系统", "System-wide")).tag(ConnectionIngress.Mode.system)
+                    Text(state.tr("仅 SOCKS5", "SOCKS5 only")).tag(ConnectionIngress.Mode.localSOCKS)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 200)
+                .accessibilityLabel(state.tr("连接方式", "Connection mode"))
+            }
+            if proxyOnly {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "powerplug.fill")
+                    Text(state.tr(
+                        "不接管系统流量，也不改系统 DNS。只有把 SOCKS5 代理设为 127.0.0.1:\(share.port) 的程序按场景分流。",
+                        "System traffic and DNS are left untouched. Only apps using the SOCKS5 proxy 127.0.0.1:\(share.port) follow the Scenario."
+                    ))
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .font(.system(size: 11))
+                .foregroundStyle(XDialPalette.proxyOnly)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(XDialPalette.proxyOnly.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
+            } else {
+                note(state.tr(
+                    "系统流量按当前场景分流。",
+                    "System traffic follows the current Scenario."
+                ))
+            }
+            if share.ingressRequiresReconnect {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .foregroundStyle(XDialPalette.warning)
+                    Text(state.tr("当前连接仍按原方式运行，重连后生效。", "The current connection keeps its mode until you reconnect."))
+                        .font(.system(size: 11))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button(state.tr("应用并重连", "Apply & Reconnect")) { state.reconnect() }
+                        .disabled(!state.canConnect)
+                }
+            }
+            if !proxyOnly {
+                Toggle(state.tr("同时开放本机 SOCKS5", "Also open local SOCKS5"), isOn: $share.isEnabled)
+                    .toggleStyle(.switch)
+            }
+            HStack(spacing: 8) {
+                Text(state.tr("SOCKS5 端口", "SOCKS5 port"))
+                SettingsDraftInput(portText, onCommit: {}) {
+                    TextField(state.tr("端口", "Port"), text: $0)
+                        .labelsHidden()
+                        .monospacedDigit()
+                        .frame(width: 72)
+                }
+                .accessibilityLabel(state.tr("本机 SOCKS5 端口", "Local SOCKS5 port"))
+                if portInvalid {
+                    Text(state.tr("端口需在 1024–65535 之间", "Use a port from 1024 to 65535"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(XDialPalette.danger)
+                }
+                Spacer(minLength: 0)
+            }
+            if let status {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: status.symbol)
+                        .foregroundStyle(status.color)
+                    Text(status.text)
+                        .font(.system(size: 11))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if status.retryable {
+                        Button(state.tr("重试", "Retry")) { share.retry() }
+                            .buttonStyle(.link)
+                            .font(.system(size: 11))
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+            note(state.tr(
+                "端口只接受本机连接，无需认证，仅支持 TCP。接管系统时开关与端口立即生效；切换连接方式或修改仅 SOCKS5 的端口需要重连。",
+                "The port accepts local connections only, without authentication, TCP only. While system-wide, the switch and port apply immediately; changing the mode or the SOCKS5-only port requires reconnecting."
+            ))
+        }
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var portText: Binding<String> {
+        Binding(
+            get: { String(share.port) },
+            set: { text in
+                let port = Int(text.trimmingCharacters(in: .whitespaces))
+                portInvalid = !(port.map { share.setPort($0) } ?? false)
+            }
+        )
+    }
+
+    private struct Status {
+        let symbol: String
+        let color: Color
+        let text: String
+        let retryable: Bool
+    }
+
+    private var status: Status? {
+        let committedProxyOnly = share.committedIngress?.mode == .localSOCKS
+        let port = committedProxyOnly
+            ? Int(share.committedIngress?.localSOCKSPort ?? UInt16(share.port))
+            : share.port
+        let address = "127.0.0.1:\(port)"
+        switch share.phase {
+        case .off:
+            return nil
+        case .waitingForConnection:
+            return Status(symbol: "clock", color: .secondary,
+                          text: state.tr("连接后开始监听 \(address)", "Starts listening on \(address) after connecting"),
+                          retryable: false)
+        case .applying:
+            return Status(symbol: "ellipsis.circle", color: XDialPalette.accent,
+                          text: state.tr("正在开启 \(address)", "Opening \(address)"), retryable: false)
+        case .listening:
+            return Status(symbol: "checkmark.circle.fill",
+                          color: committedProxyOnly ? XDialPalette.proxyOnly : XDialPalette.success,
+                          text: state.tr("正在监听 \(address)", "Listening on \(address)"), retryable: false)
+        case let .failed(code):
+            let text = code == "address-in-use"
+                ? state.tr("端口 \(port) 已被其他程序占用", "Port \(port) is already in use by another app")
+                : state.tr("无法监听 \(address)（\(code)）", "Cannot listen on \(address) (\(code))")
+            return Status(symbol: "exclamationmark.triangle.fill", color: XDialPalette.danger,
+                          text: text, retryable: true)
+        case .unavailable:
+            return Status(symbol: "questionmark.circle", color: XDialPalette.warning,
+                          text: state.tr("暂时无法确认监听状态", "Listening state is currently unavailable"),
+                          retryable: true)
+        }
     }
 }

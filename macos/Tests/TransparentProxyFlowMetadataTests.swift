@@ -300,35 +300,80 @@ final class TransparentProxyFlowMetadataTests: XCTestCase {
         )
     }
 
-    func testEncodesBoundUDPAssociationWithoutFakeDestination() throws {
-        let encoded = try XCTUnwrap(
-            TransparentProxyFlowMetadata.encodeBoundAssociation(
-                boundInterface: "en0"
+    func testEncodesUDPAssociationSocketFacts() throws {
+        let bound = try XCTUnwrap(
+            TransparentProxyFlowMetadata.encodeUDPAssociation(
+                boundInterface: "en0",
+                sourcePort: 5901
             )
         )
-
         XCTAssertEqual(
-            Array(encoded),
-            [0x00, 0x58, 0x44, 0x02, 0x04, 0x03, 0x65, 0x6e, 0x30]
+            Array(bound),
+            [0x00, 0x58, 0x44, 0x03, 0x0c, 0x03, 0x65, 0x6e, 0x30, 0x17, 0x0d]
         )
+
+        let unbound = try XCTUnwrap(
+            TransparentProxyFlowMetadata.encodeUDPAssociation(
+                boundInterface: nil,
+                sourcePort: 5900
+            )
+        )
+        XCTAssertEqual(
+            Array(unbound),
+            [0x00, 0x58, 0x44, 0x03, 0x08, 0x17, 0x0c]
+        )
+
+        let specific = try XCTUnwrap(
+            TransparentProxyFlowMetadata.encodeUDPAssociation(
+                boundInterface: nil,
+                sourcePort: 5900,
+                sourceAddress: .ipv6(IPv6Address("fd7a:115c:a1e0::1")!)
+            )
+        )
+        XCTAssertEqual(
+            Array(specific),
+            [0x00, 0x58, 0x44, 0x03, 0x18, 0x17, 0x0c, 0x04]
+                + Array(IPv6Address("fd7a:115c:a1e0::1")!.rawValue)
+        )
+
+        // The wildcard is the default bind, and a link-local address cannot
+        // be bound without its scope: neither is stated.
+        for host: Network.NWEndpoint.Host in [
+            .ipv4(.any), .ipv6(.any), .ipv6(IPv6Address("fe80::1")!),
+            .name("localhost", nil),
+        ] {
+            XCTAssertEqual(
+                TransparentProxyFlowMetadata.encodeUDPAssociation(
+                    boundInterface: nil,
+                    sourcePort: 5900,
+                    sourceAddress: host
+                ),
+                unbound
+            )
+        }
     }
 
-    func testRejectsInvalidBoundInterfaceMetadata() {
+    func testRejectsInvalidUDPAssociationMetadata() {
         XCTAssertNil(
-            TransparentProxyFlowMetadata.encodeBoundAssociation(
-                boundInterface: ""
+            TransparentProxyFlowMetadata.encodeUDPAssociation(
+                boundInterface: nil,
+                sourcePort: nil
             )
         )
         XCTAssertNil(
-            TransparentProxyFlowMetadata.encodeBoundAssociation(
-                boundInterface: String(repeating: "a", count: 16)
+            TransparentProxyFlowMetadata.encodeUDPAssociation(
+                boundInterface: nil,
+                sourcePort: 0
             )
         )
-        XCTAssertNil(
-            TransparentProxyFlowMetadata.encodeBoundAssociation(
-                boundInterface: "无线"
+        for boundInterface in ["", String(repeating: "a", count: 16), "无线"] {
+            XCTAssertNil(
+                TransparentProxyFlowMetadata.encodeUDPAssociation(
+                    boundInterface: boundInterface,
+                    sourcePort: 5901
+                )
             )
-        )
+        }
     }
 
     func testDatagramSOCKSHostUsesTrustedConnectByNameHostname() throws {
@@ -404,5 +449,71 @@ final class TransparentProxyFlowMetadataTests: XCTestCase {
             return XCTFail("expected literal IPv6 resolver destination")
         }
         XCTAssertEqual(selectedAddress, resolver)
+    }
+}
+
+final class FlowSystemInterfaceTests: XCTestCase {
+    func testBoundFlowKeepsItsBinding() {
+        XCTAssertEqual(
+            FlowSystemInterface(isBound: true, interfaceName: "utun4"),
+            .bound("utun4")
+        )
+    }
+
+    func testBoundFlowWithoutInterfaceIsInvalid() {
+        XCTAssertEqual(
+            FlowSystemInterface(isBound: true, interfaceName: nil),
+            .invalid
+        )
+        XCTAssertEqual(
+            FlowSystemInterface(isBound: true, interfaceName: ""),
+            .invalid
+        )
+    }
+
+    /// An unbound socket to a Tailnet or MagicDNS address was routed to the
+    /// VPN's utun by the system table; Direct must not send it out en0.
+    func testUnboundFlowCarriesTheRoutedInterface() {
+        let choice = FlowSystemInterface(isBound: false, interfaceName: "utun4")
+        XCTAssertEqual(choice, .routed("utun4"))
+        XCTAssertEqual(choice.name, "utun4")
+    }
+
+    func testUnboundFlowWithoutUsableInterfaceKeepsTheDefault() {
+        XCTAssertEqual(
+            FlowSystemInterface(isBound: false, interfaceName: nil),
+            .none
+        )
+        XCTAssertEqual(
+            FlowSystemInterface(
+                isBound: false,
+                interfaceName: "an-interface-name-too-long"
+            ),
+            .none
+        )
+        XCTAssertNil(FlowSystemInterface.none.name)
+    }
+
+    func testRoutedInterfaceTravelsInTheSameEnvelopeAsABinding() throws {
+        let tailnet = try XCTUnwrap(IPv4Address("100.103.86.57"))
+        let choice = FlowSystemInterface(isBound: false, interfaceName: "utun4")
+        let routed = TransparentProxyFlowMetadata.encodeBoundFlow(
+            hostname: nil,
+            endpointHost: .ipv4(tailnet),
+            boundInterface: try XCTUnwrap(choice.name)
+        )
+        let bound = TransparentProxyFlowMetadata.encodeBoundFlow(
+            hostname: nil,
+            endpointHost: .ipv4(tailnet),
+            boundInterface: "utun4"
+        )
+        XCTAssertNotNil(routed)
+        XCTAssertEqual(routed, bound)
+        XCTAssertNotNil(
+            TransparentProxyFlowMetadata.encodeUDPAssociation(
+                boundInterface: try XCTUnwrap(choice.name),
+                sourcePort: nil
+            )
+        )
     }
 }

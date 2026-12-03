@@ -28,7 +28,9 @@ final class EmbeddedSingBoxRuntime {
 
     struct Session {
         let networkEpochID: String
-        let port: UInt16
+        /// The socket file this generation's sing-box entry listens on. The
+        /// entry takes no port; see `RelayStreamFrame`.
+        let relaySocketPath: String
         let credentials: SOCKSCredentials
         /// Active Surge-style process selectors in Scenario binding order, each
         /// paired with its per-session SOCKS credentials. This list is never
@@ -326,6 +328,7 @@ final class EmbeddedSingBoxRuntime {
     }
 
     private let logger: Logger
+    private let dataPlaneLogSink = DataPlaneLogSink()
     private let callback: EngineCallback
     private let engineLock = NSLock()
     private var engine: LibboxLibbox?
@@ -348,13 +351,20 @@ final class EmbeddedSingBoxRuntime {
         let anyConnectTaskID: String?
     }
     private var preparedSwitchState: PreparedSwitchState?
+    private let lineRecoveryConditions: LineRecoveryConditionsRelay?
+    private let relaySockets: RelaySocketDirectory?
 
     init(
         logger: Logger,
+        lineRecoveryConditions: LineRecoveryConditionsRelay? = nil,
         onFatalError:
             @escaping @Sendable (ConnectionRuntimeFailure) -> Void
     ) {
         self.logger = logger
+        self.lineRecoveryConditions = lineRecoveryConditions
+        relaySockets = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: Self.networkStateGroup
+        ).map { RelaySocketDirectory(container: $0) }
         callback = EngineCallback(
             logger: logger,
             onFatalError: onFatalError
@@ -372,7 +382,7 @@ final class EmbeddedSingBoxRuntime {
             throw RuntimeError.alreadyRunning
         }
 
-        let port = UInt16.random(in: 20_000 ... 60_000)
+        let relaySocketPath = try makeRelaySocketPath()
         let credentials = SOCKSCredentials(
             username: UUID().uuidString,
             password: UUID().uuidString + UUID().uuidString
@@ -388,14 +398,10 @@ final class EmbeddedSingBoxRuntime {
             reporter: reporter,
             cancellation: cancellation
         )
-        var bootstrapPort = UInt16.random(in: 20_000 ... 60_000)
-        while bootstrapPort == port {
-            bootstrapPort = UInt16.random(in: 20_000 ... 60_000)
-        }
         let bootstrap = try generateRuleSetBootstrap(
             profileJSON: profileJSON,
             basePath: basePath,
-            port: bootstrapPort,
+            relaySocketPath: try makeRelaySocketPath(),
             networkSnapshot: networkSnapshot,
             directIPv6Available: directIPv6Available
         )
@@ -413,7 +419,7 @@ final class EmbeddedSingBoxRuntime {
         let envelope = try generateSessionEnvelope(
             profileJSON: profileJSON,
             basePath: basePath,
-            port: port,
+            relaySocketPath: relaySocketPath,
             credentials: credentials,
             networkSnapshot: networkSnapshot,
             directIPv6Available: directIPv6Available,
@@ -429,6 +435,18 @@ final class EmbeddedSingBoxRuntime {
         try checkCancellation(cancellation)
         guard let instance = LibboxNew(callback) else {
             throw RuntimeError.unavailable
+        }
+        instance.setDataPlaneLogSink(dataPlaneLogSink)
+        // Before any Line can start its local recovery, so a sleep report that
+        // arrived during preparation already gates it.
+        lineRecoveryConditions?.attach { [weak instance, logger = self.logger] json in
+            do {
+                try instance?.setLineRecoveryConditions(json)
+            } catch {
+                logger.error(
+                    "line-recovery-conditions-rejected error=\(error.localizedDescription, privacy: .public)"
+                )
+            }
         }
         let anyConnectTaskID = envelope.plan.tasks.first {
             $0.kind == "line" && $0.resourceType == "vpn"
@@ -475,7 +493,7 @@ final class EmbeddedSingBoxRuntime {
                 generation: .active
             )
             var finalEnvelope = envelope
-            var finalPort = port
+            var finalRelaySocketPath = relaySocketPath
             var finalCredentials = credentials
             var finalReadiness = baselineReadiness
             if requiresConstrainedRegeneration(
@@ -486,16 +504,10 @@ final class EmbeddedSingBoxRuntime {
                     LineAddressFamilyCapabilityCodec.encodeSnapshot(
                         baselineReadiness.lineCapabilities
                     )
-                var constrainedPort = UInt16.random(
-                    in: 20_000 ... 60_000
-                )
-                while constrainedPort == port ||
-                    constrainedPort == bootstrapPort
-                {
-                    constrainedPort = UInt16.random(
-                        in: 20_000 ... 60_000
-                    )
-                }
+                // Both generations listen until the switch commits, so the
+                // constrained one needs a socket of its own.
+                let constrainedRelaySocketPath =
+                    try makeRelaySocketPath()
                 let constrainedCredentials = SOCKSCredentials(
                     username: UUID().uuidString,
                     password:
@@ -504,7 +516,7 @@ final class EmbeddedSingBoxRuntime {
                 let constrainedEnvelope = try generateSessionEnvelope(
                     profileJSON: profileJSON,
                     basePath: basePath,
-                    port: constrainedPort,
+                    relaySocketPath: constrainedRelaySocketPath,
                     credentials: constrainedCredentials,
                     networkSnapshot: networkSnapshot,
                     directIPv6Available: directIPv6Available,
@@ -547,7 +559,7 @@ final class EmbeddedSingBoxRuntime {
                 try instance.commitPreparedSwitch()
                 try instance.retireCommittedSwitch()
                 finalEnvelope = constrainedEnvelope
-                finalPort = constrainedPort
+                finalRelaySocketPath = constrainedRelaySocketPath
                 finalCredentials = constrainedCredentials
                 // The constrained configuration was compiled from the
                 // baseline facts; the second probe only confirmed them.
@@ -602,10 +614,12 @@ final class EmbeddedSingBoxRuntime {
                 id: "data-plane:sing-box",
                 state: .ready
             )
-            logger.notice("sing-box-started port=\(finalPort)")
+            logger.notice(
+                "sing-box-started entry=relay-socket path-bytes=\(finalRelaySocketPath.utf8.count)"
+            )
             return Session(
                 networkEpochID: networkEpochID,
-                port: finalPort,
+                relaySocketPath: finalRelaySocketPath,
                 credentials: finalCredentials,
                 applicationProcessCredentials:
                     (finalEnvelope.applicationProcessCredentials ?? []).map { entry in
@@ -678,10 +692,9 @@ final class EmbeddedSingBoxRuntime {
             forceNew: refreshLineRuntimes
         )
 
-        var port = UInt16.random(in: 20_000 ... 60_000)
-        while port == sourceSession.port {
-            port = UInt16.random(in: 20_000 ... 60_000)
-        }
+        // The committed generation keeps listening while this candidate is
+        // prepared, so the candidate gets a socket of its own.
+        var relaySocketPath = try makeRelaySocketPath()
         let credentials = SOCKSCredentials(
             username: UUID().uuidString,
             password: UUID().uuidString + UUID().uuidString
@@ -694,14 +707,10 @@ final class EmbeddedSingBoxRuntime {
             reporter: reporter,
             cancellation: cancellation
         )
-        var bootstrapPort = UInt16.random(in: 20_000 ... 60_000)
-        while bootstrapPort == port || bootstrapPort == sourceSession.port {
-            bootstrapPort = UInt16.random(in: 20_000 ... 60_000)
-        }
         let bootstrap = try generateRuleSetBootstrap(
             profileJSON: profileJSON,
             basePath: basePath,
-            port: bootstrapPort,
+            relaySocketPath: try makeRelaySocketPath(),
             networkSnapshot: networkSnapshot,
             directIPv6Available: directIPv6Available
         )
@@ -717,7 +726,7 @@ final class EmbeddedSingBoxRuntime {
         let envelope = try generateSessionEnvelope(
             profileJSON: profileJSON,
             basePath: basePath,
-            port: port,
+            relaySocketPath: relaySocketPath,
             credentials: credentials,
             networkSnapshot: networkSnapshot,
             directIPv6Available: directIPv6Available,
@@ -763,10 +772,14 @@ final class EmbeddedSingBoxRuntime {
                     )
                 try instance.abortPreparedSwitch()
                 try checkCancellation(cancellation)
+                // Never reuse the aborted generation's path: a listener
+                // removes its socket file when it closes, and that must not
+                // be the file a newer listener just bound.
+                relaySocketPath = try makeRelaySocketPath()
                 let constrainedEnvelope = try generateSessionEnvelope(
                     profileJSON: profileJSON,
                     basePath: basePath,
-                    port: port,
+                    relaySocketPath: relaySocketPath,
                     credentials: credentials,
                     networkSnapshot: networkSnapshot,
                     directIPv6Available: directIPv6Available,
@@ -858,7 +871,7 @@ final class EmbeddedSingBoxRuntime {
             let preparedID = UUID()
             let candidateSession = Session(
                 networkEpochID: networkEpochID,
-                port: port,
+                relaySocketPath: relaySocketPath,
                 credentials: credentials,
                 applicationProcessCredentials:
                     (finalEnvelope.applicationProcessCredentials ?? []).map { entry in
@@ -1181,7 +1194,7 @@ final class EmbeddedSingBoxRuntime {
     private func generateSessionEnvelope(
         profileJSON: String,
         basePath: URL,
-        port: UInt16,
+        relaySocketPath: String,
         credentials: SOCKSCredentials,
         networkSnapshot: InterfaceSnapshot,
         directIPv6Available: Bool,
@@ -1195,7 +1208,7 @@ final class EmbeddedSingBoxRuntime {
                 LibboxGenerateTransparentProxySessionWithLineCapabilitiesAndCallback(
                     profileJSON,
                     basePath.path,
-                    Int(port),
+                    relaySocketPath,
                     credentials.username,
                     credentials.password,
                     networkSnapshot.defaultInterface.name,
@@ -1210,7 +1223,7 @@ final class EmbeddedSingBoxRuntime {
                 LibboxGenerateTransparentProxySessionWithCapabilitiesAndCallback(
                     profileJSON,
                     basePath.path,
-                    Int(port),
+                    relaySocketPath,
                     credentials.username,
                     credentials.password,
                     networkSnapshot.defaultInterface.name,
@@ -1229,7 +1242,7 @@ final class EmbeddedSingBoxRuntime {
     private func generateRuleSetBootstrap(
         profileJSON: String,
         basePath: URL,
-        port: UInt16,
+        relaySocketPath: String,
         networkSnapshot: InterfaceSnapshot,
         directIPv6Available: Bool
     ) throws -> RuleSetBootstrapEnvelope {
@@ -1240,7 +1253,7 @@ final class EmbeddedSingBoxRuntime {
             LibboxGenerateTransparentProxyRuleSetBootstrapWithCapabilities(
                 profileJSON,
                 basePath.path,
-                Int(port),
+                relaySocketPath,
                 username,
                 password,
                 networkSnapshot.defaultInterface.name,
@@ -1857,6 +1870,7 @@ final class EmbeddedSingBoxRuntime {
         guard let instance = LibboxNew(bootstrapCallback) else {
             throw RuntimeError.unavailable
         }
+        instance.setDataPlaneLogSink(dataPlaneLogSink)
         engineLock.lock()
         acquisitionEngine = instance
         engineLock.unlock()
@@ -2101,6 +2115,7 @@ final class EmbeddedSingBoxRuntime {
 
     func stop() throws {
         callback.markStopped()
+        lineRecoveryConditions?.detach()
         engineLock.lock()
         let current = engine
         let currentAcquisition = acquisitionEngine
@@ -2124,6 +2139,16 @@ final class EmbeddedSingBoxRuntime {
         let current = engine
         engineLock.unlock()
         return current
+    }
+
+    /// Reserves the socket file one sing-box generation listens on. Paths are
+    /// never reused within a process, and the first call clears whatever a
+    /// previous Provider process left in the directory.
+    private func makeRelaySocketPath() throws -> String {
+        guard let relaySockets else {
+            throw RuntimeError.storageUnavailable
+        }
+        return try relaySockets.makeSocketPath()
     }
 
     private func runtimeDirectory(profileJSON: String) throws -> URL {
@@ -2193,6 +2218,7 @@ final class EmbeddedSingBoxRuntime {
         var finalDERPPathObservation:
             TailscalePeerDERPPathObservation?
         var runtimeRefreshAttempted = false
+        var nonHomeDERPReleased = false
         while Date() < deadline {
             try checkCancellation(cancellation)
             var statusError: NSError?
@@ -2372,6 +2398,26 @@ final class EmbeddedSingBoxRuntime {
                         logger.notice(
                             "tailscale-egress-probe-failed sample=post-probe active=\(latest.node.active) pathCandidate=\(latest.node.pathCandidate, privacy: .public) tx=\(latest.node.txBytes) rx=\(latest.node.rxBytes) handshake=\(latest.node.hasHandshake) map=\(latest.node.inNetworkMap) magic=\(latest.node.inMagicSock) engine=\(latest.node.inEngine) controlGeneration=\(latest.status.readiness.control.generation) derpClients=\(latest.status.readiness.derp.clientCount) derpReady=\(latest.status.readiness.derp.protocolReadyCount) homeState=\(latest.status.readiness.derp.homeState, privacy: .public) netInfoSet=\(latest.status.readiness.control.setForCurrentClient) preferredRelation=\(latest.status.readiness.control.preferredDERPRelation, privacy: .public) health=\(latest.status.healthCount) controlSelfHome=\(latest.status.controlSelfHomePresent) controlHomeRelation=\(latest.node.controlHomeRelation, privacy: .public) derpPath=\(latest.node.derpPath.logSummary, privacy: .public)"
                         )
+                        if !nonHomeDERPReleased,
+                            let probeError = lastProbeError,
+                            shouldReleaseTailscaleNonHomeDERP(
+                                clientCount: latest.status.readiness.derp
+                                    .clientCount,
+                                homeState: latest.status.readiness.derp
+                                    .homeState,
+                                pathCandidate: latest.node.pathCandidate,
+                                probeTimedOut: tailscaleRealEgressTimedOut(
+                                    probeError
+                                )
+                            )
+                        {
+                            nonHomeDERPReleased = true
+                            releaseTailscaleNonHomeDERP(
+                                instance,
+                                generation: generation,
+                                endpointTag: target.endpointTag
+                            )
+                        }
                     } else {
                         // The post-probe sample is the chronology authority.
                         // Do not classify from the pre-probe snapshot if the
@@ -2558,6 +2604,34 @@ final class EmbeddedSingBoxRuntime {
             throw TailscaleEgressFailure.wrap(lastProbeError, taskID: taskID)
         }
         throw RuntimeError.tailscaleReadinessTimedOut(lastState)
+    }
+
+    private func releaseTailscaleNonHomeDERP(
+        _ instance: LibboxLibbox,
+        generation: TailscaleRuntimeGeneration,
+        endpointTag: String
+    ) {
+        var releaseError: NSError?
+        let closed: String
+        switch generation {
+        case .active:
+            closed = instance.releaseNonHomeDERP(
+                endpointTag,
+                error: &releaseError
+            )
+        case .preparedSwitch:
+            closed = instance.releasePreparedSwitchNonHomeDERP(
+                endpointTag,
+                error: &releaseError
+            )
+        }
+        if releaseError == nil {
+            logger.notice(
+                "tailscale-non-home-derp-released closed=\(closed, privacy: .public)"
+            )
+        } else {
+            logger.error("tailscale-non-home-derp-release-failed")
+        }
     }
 
     private func probeTailscaleGenerationOutbound(
@@ -2927,6 +3001,26 @@ private final class EngineCallback: NSObject, LibboxCallbackProtocol {
                     message: "AnyConnect 线路已恢复，其他线路未重启",
                     taskID: currentTaskID
                 )
+            case .idle:
+                // Dormant is not a recovery: the Line keeps its ready task and
+                // re-establishes its session when something needs it.
+                currentReporter.note(
+                    code: "anyconnect-line-idle",
+                    message: "服务器按空闲策略结束了 AnyConnect 会话，有流量时再连接",
+                    taskID: currentTaskID
+                )
+            case .waiting:
+                currentReporter.setTask(
+                    id: currentTaskID,
+                    state: .running
+                )
+                currentReporter.note(
+                    code: "anyconnect-line-waiting-for-network",
+                    message: lineStatus.reason == "system-asleep"
+                        ? "AnyConnect 线路等待系统完整唤醒后重连，不消耗重试次数"
+                        : "AnyConnect 线路等待可用网络后重连，不消耗重试次数",
+                    taskID: currentTaskID
+                )
             }
         }
         logger.notice(
@@ -3093,6 +3187,12 @@ extension RuntimeError: LocalizedError {
         switch self {
         case .underlayEgressUnavailable:
             ConnectionFailureCode.underlayEgressUnavailable
+        case .tailscaleLoginRequired:
+            "tailscale-login-required"
+        case .tailscaleUnavailable:
+            "tailscale-unavailable"
+        case .invalidTailscaleStatus:
+            "tailscale-status-invalid"
         case .tailscaleExitNodeUnavailable:
             "tailscale-exit-node-unavailable"
         case .tailscaleMagicDNSUnavailable:

@@ -21,7 +21,6 @@ struct MainPopover: View {
     @ObservedObject private var networkInfo = NetworkInfo.shared
     @StateObject private var trafficInfo = TrafficInfo()
     @State private var hoveredScenarioID: String?
-    @State private var settingsButtonHovered = false
     @State private var showsConnectionDetails = true
     @State private var showsPolicyMappings = false
 
@@ -36,15 +35,30 @@ struct MainPopover: View {
     private let successColor = XDialPalette.success
     private let dangerColor = XDialPalette.danger
     private let warningColor = XDialPalette.warning
+    private let proxyOnlyColor = XDialPalette.proxyOnly
 
     var body: some View {
         VStack(spacing: 0) {
             header
             Divider()
+            runtimeSummary
+            Divider()
             scenarioCarousel
+            if let port = proxyOnlyPort {
+                Divider()
+                proxyOnlyBand(port: port)
+            }
             if needsSSIDAccess {
                 Divider()
                 ssidAccessWarningBand
+            }
+            if let blocker = state.connectionConfigurationBlocker {
+                Divider()
+                connectionBlockerBand(blocker)
+            }
+            if state.showsParkedRecoveryNotice {
+                Divider()
+                parkedRecoveryBand
             }
             if let failure = scenarioSwitchFailureProjection {
                 Divider()
@@ -74,10 +88,15 @@ struct MainPopover: View {
         .contextMenu {
             if let candidate = updater.releaseCandidate {
                 Button(
-                    state.tr(
-                        "新版本 v\(candidate.version)…",
-                        "New Version v\(candidate.version)…"
-                    )
+                    candidate.channel == .beta
+                        ? state.tr(
+                            "beta 版本 \(candidate.tag)…",
+                            "Beta Version \(candidate.tag)…"
+                        )
+                        : state.tr(
+                            "新版本 \(candidate.tag)…",
+                            "New Version \(candidate.tag)…"
+                        )
                 ) {
                     presentUpdateWindow()
                 }
@@ -142,6 +161,33 @@ struct MainPopover: View {
                             in: Capsule()
                         )
                     }
+                    if isProxyOnly {
+                        Button {
+                            state.editorPosition.showGeneral(.startup)
+                            openSettingsWindow()
+                        } label: {
+                            Text(state.tr("仅 SOCKS5", "SOCKS5 only"))
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(proxyOnlyColor)
+                                .padding(.horizontal, 7)
+                                .frame(height: 20)
+                                .background(proxyOnlyColor.opacity(0.12), in: Capsule())
+                                .overlay {
+                                    Capsule().stroke(proxyOnlyColor.opacity(0.32), lineWidth: 0.75)
+                                }
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help(state.tr("打开连接方式设置", "Open connection mode settings"))
+                        .accessibilityLabel(state.tr(
+                            "仅 SOCKS5，系统流量未经过 XDial",
+                            "SOCKS5 only; system traffic does not pass through XDial"
+                        ))
+                        .accessibilityHint(state.tr(
+                            "打开通用设置中的连接方式",
+                            "Opens the connection mode in General settings"
+                        ))
+                    }
                 }
             }
             if let candidate = updater.releaseCandidate {
@@ -152,8 +198,18 @@ struct MainPopover: View {
                         Circle()
                             .fill(XDialPalette.danger)
                             .frame(width: 5, height: 5)
-                        Text("v\(candidate.version)")
-                            .font(.system(size: 10.5, weight: .semibold))
+                        // A beta shows its X.Y.Z with the window's Beta mark
+                        // carrying beta.N, about as wide as the bare tag.
+                        if candidate.channel == .beta,
+                           let tag = candidate.releaseTag,
+                           let beta = tag.beta {
+                            Text(verbatim: "v\(tag.version)")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            AppUpdateBetaBadge(text: "beta.\(beta)")
+                        } else {
+                            Text(candidate.tag)
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
                     }
                     .foregroundStyle(XDialPalette.warning)
                     .padding(.horizontal, 7)
@@ -172,49 +228,35 @@ struct MainPopover: View {
                 .buttonStyle(.plain)
                 .help(state.tr("打开 XDial 更新", "Open XDial Update"))
                 .accessibilityLabel(
-                    state.tr(
-                        "新版本 v\(candidate.version) 可用",
-                        "New version v\(candidate.version) available"
-                    )
+                    candidate.channel == .beta
+                        ? state.tr(
+                            "beta 版本 \(candidate.tag) 可用",
+                            "Beta version \(candidate.tag) available"
+                        )
+                        : state.tr(
+                            "新版本 \(candidate.tag) 可用",
+                            "New version \(candidate.tag) available"
+                        )
                 )
             }
             Spacer()
-            Button {
-                ApplicationWindowLifecycleController.shared
-                    .prepareToPresentSettingsWindow()
-                openWindow(id: "settings")
-                NSApp.activate(ignoringOtherApps: true)
-            } label: {
-                Image(systemName: "gearshape.fill")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .symbolRenderingMode(.monochrome)
-                    .frame(width: 28, height: 28)
-                    .background(
-                        XDialPalette.accent.opacity(
-                            settingsButtonHovered ? 0.18 : 0.11
-                        ),
-                        in: Circle()
-                    )
-                    .overlay {
-                        Circle().stroke(
-                            XDialPalette.accent.opacity(
-                                settingsButtonHovered ? 0.44 : 0.28
-                            ),
-                            lineWidth: 0.75
-                        )
-                    }
+            PopoverHeaderIconButton(
+                systemName: "gearshape.fill",
+                title: state.tr("设置", "Settings"),
+                tint: XDialPalette.accent
+            ) {
+                openSettingsWindow()
             }
-            .buttonStyle(.plain)
-            .keyboardShortcut(",", modifiers: .command)
-            .foregroundStyle(XDialPalette.accent)
-            .contentShape(Circle())
-            .onHover { settingsButtonHovered = $0 }
-            .animation(
-                .easeOut(duration: 0.12),
-                value: settingsButtonHovered
-            )
-            .help(state.tr("设置", "Settings"))
-            .accessibilityLabel(state.tr("设置", "Settings"))
+            PopoverHeaderIconButton(
+                systemName: "power",
+                title: state.tr(
+                    "退出 \(XDialBuildIdentity.productTitle)",
+                    "Quit \(XDialBuildIdentity.productTitle)"
+                ),
+                tint: Color.secondary
+            ) {
+                MenuBarRecoveryController.shared.requestQuit()
+            }
         }
         .padding(.horizontal, 16)
         .frame(height: 54)
@@ -231,9 +273,80 @@ struct MainPopover: View {
         }
     }
 
+    /// 仅 SOCKS5 的连接不接管系统：所有“已连接”的颜色改用暮紫，并常驻提示。
+    private var isProxyOnly: Bool {
+        proxyOnlyPort != nil
+    }
+
+    private var proxyOnlyPort: UInt16? {
+        guard state.isConnected,
+              let ingress = state.committedIngress,
+              ingress.mode == .localSOCKS else { return nil }
+        return ingress.localSOCKSPort
+    }
+
+    private var connectedColor: Color {
+        isProxyOnly ? proxyOnlyColor : successColor
+    }
+
+    private func proxyOnlyBand(port: UInt16) -> some View {
+        let address = "127.0.0.1:\(port)"
+        return HStack(alignment: .top, spacing: 9) {
+            Image(systemName: "powerplug.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(proxyOnlyColor)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(state.tr(
+                    "系统流量没有经过 XDial",
+                    "System traffic is not going through XDial"
+                ))
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.primary.opacity(0.82))
+                .fixedSize(horizontal: false, vertical: true)
+                Text(state.tr(
+                    "只有把 SOCKS5 代理设为 \(address) 的程序按场景分流。",
+                    "Only apps using the SOCKS5 proxy \(address) follow the Scenario."
+                ))
+                .font(.system(size: 9.5))
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 6)
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(address, forType: .string)
+            } label: {
+                Image(systemName: "doc.on.doc")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(proxyOnlyColor)
+                    .frame(width: 26, height: 26)
+                    .background(proxyOnlyColor.opacity(0.1), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help(state.tr("复制 \(address)", "Copy \(address)"))
+            .accessibilityLabel(state.tr("复制代理地址", "Copy proxy address"))
+        }
+        .padding(.leading, 20)
+        .padding(.trailing, 14)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            LinearGradient(
+                colors: [
+                    proxyOnlyColor.opacity(0.11),
+                    proxyOnlyColor.opacity(0.035),
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+        }
+    }
+
     private var headerAccent: Color {
         if state.isConnected {
-            return successColor
+            return connectedColor
         }
         if state.isBusy {
             return progressColor
@@ -245,11 +358,36 @@ struct MainPopover: View {
         return Color.secondary.opacity(0.82)
     }
 
+    private func openSettingsWindow() {
+        ApplicationWindowLifecycleController.shared
+            .prepareToPresentSettingsWindow()
+        openWindow(id: "settings")
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     private func presentUpdateWindow() {
         ApplicationWindowLifecycleController.shared
             .prepareToPresentUpdateWindow()
         openWindow(id: "update")
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// Runtime facts and editable scenario choices are deliberately separate.
+    private var runtimeSummary: some View {
+        let presentation = ScenarioConnectionPresentation.resolve(
+            status: state.engine.status,
+            wakeReconnectPhase: state.wakeReconnectPhase,
+            lastError: state.engine.lastError,
+            report: state.presentedConnectionReport
+        )
+        return ScenarioRuntimeSummaryView(
+            title: presentation.title(state.tr, statusText: state.statusText),
+            detail: presentation.detail(state.tr),
+            runningScenario: state.isConnected ? state.presentedConnectionReport.map {
+                state.tr("运行场景：\($0.scenario.name)", "Running scenario: \($0.scenario.name)")
+            } : nil
+        )
+        .padding(16)
     }
 
     @ViewBuilder
@@ -414,7 +552,13 @@ struct MainPopover: View {
                 )
         case .connected:
             Circle()
-                .stroke(successColor, lineWidth: 4)
+                .stroke(
+                    connectedColor,
+                    style: StrokeStyle(
+                        lineWidth: 4,
+                        dash: isProxyOnly ? [7, 4] : []
+                    )
+                )
         case .failed:
             Circle()
                 .trim(from: 0.06, to: 0.94)
@@ -522,6 +666,91 @@ struct MainPopover: View {
                 )
             }
         }
+    }
+
+    private func connectionBlockerBand(
+        _ blocker: ConnectionConfigurationBlocker
+    ) -> some View {
+        HStack(alignment: .top, spacing: 9) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(warningColor)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(blocker.title(state.tr))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.primary.opacity(0.82))
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(blocker.detail(state.tr))
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 6)
+            Button(blocker.actionTitle(state.tr)) {
+                state.revealConnectionBlocker(blocker)
+                openSettingsWindow()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .fixedSize()
+        }
+        .padding(.leading, 20)
+        .padding(.trailing, 14)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            LinearGradient(
+                colors: [
+                    warningColor.opacity(0.075),
+                    warningColor.opacity(0.025),
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+        }
+    }
+
+    /// Automatic reconnect used up its budget on a network-related failure.
+    /// The failure itself stays in the details below; this band only states
+    /// that recovery is waiting for a network change and offers a retry with
+    /// a fresh budget.
+    private var parkedRecoveryBand: some View {
+        HStack(alignment: .top, spacing: 9) {
+            Image(systemName: "pause.circle.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(warningColor)
+                .padding(.top, 1)
+            Text(state.tr(
+                "自动重连已暂停，网络变化时会再试",
+                "Automatic reconnect paused; it will retry when the network changes"
+            ))
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(.primary.opacity(0.82))
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 6)
+            Button(state.tr("立即重试", "Retry Now")) {
+                state.retryAutomaticReconnectNow()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .fixedSize()
+        }
+        .padding(.leading, 20)
+        .padding(.trailing, 14)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            LinearGradient(
+                colors: [
+                    warningColor.opacity(0.075),
+                    warningColor.opacity(0.025),
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+        }
+        .accessibilityElement(children: .contain)
     }
 
     private var ssidAccessWarningBand: some View {
@@ -941,7 +1170,7 @@ struct MainPopover: View {
                         .foregroundStyle(.tertiary)
                     Text(mapping.lineName)
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(successColor)
+                        .foregroundStyle(connectedColor)
                         .lineLimit(1)
                         .frame(width: 90, alignment: .leading)
                     if let line = state.profile.lines.first(where: { $0.id == mapping.lineID }) {
@@ -1319,7 +1548,10 @@ struct MainPopover: View {
         case .connected:
             return hovered
                 ? ScenarioBadge(symbol: "power", color: dangerColor)
-                : ScenarioBadge(symbol: "checkmark", color: successColor)
+                : ScenarioBadge(
+                    symbol: isProxyOnly ? "powerplug.fill" : "checkmark",
+                    color: connectedColor
+                )
         case .failed:
             return hovered
                 ? ScenarioBadge(symbol: "arrow.clockwise", color: actionColor)
@@ -1367,7 +1599,7 @@ struct MainPopover: View {
     private func iconColor(for visualState: ScenarioVisualState) -> Color {
         switch visualState {
         case .connected:
-            successColor
+            connectedColor
         case .failed:
             dangerColor
         default:
@@ -1561,6 +1793,40 @@ private enum ScenarioVisualState {
     case connecting
     case connected
     case failed
+}
+
+private struct PopoverHeaderIconButton: View {
+    let systemName: String
+    let title: String
+    let tint: Color
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 13.5, weight: .semibold))
+                .symbolRenderingMode(.monochrome)
+                .frame(width: 28, height: 28)
+                .background(
+                    tint.opacity(hovered ? 0.18 : 0.11),
+                    in: Circle()
+                )
+                .overlay {
+                    Circle().stroke(
+                        tint.opacity(hovered ? 0.44 : 0.28),
+                        lineWidth: 0.75
+                    )
+                }
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(tint)
+        .contentShape(Circle())
+        .onHover { hovered = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovered)
+        .help(title)
+        .accessibilityLabel(title)
+    }
 }
 
 private struct ScenarioBadge {

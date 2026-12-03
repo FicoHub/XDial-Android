@@ -3,9 +3,10 @@ import Foundation
 import Network
 @preconcurrency import NetworkExtension
 import OSLog
+import Security
 
 private struct ProviderRelayEndpoint: Sendable {
-    let port: UInt16
+    let relaySocketPath: String
     let credentials: SOCKSCredentials
     let applicationProcessCredentials: [ApplicationProcessCredential]
 }
@@ -131,6 +132,7 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
     private static let underlayDefaultNameOption = "underlay_default_name"
     private static let underlayDefaultIndexOption = "underlay_default_index"
     private static let systemDNSOption = "system_dns"
+    private static let underlayPathIdentityOption = "underlay_path_identity"
     private static let transactionIDOption = "transaction_id"
     private static let connectionReportOption = "connection_report"
     private static let debugFailureStageOption = "debug_failure_stage"
@@ -139,6 +141,10 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         subsystem: XDialBuildIdentity.transparentProxyIdentifier,
         category: "provider"
     )
+    /// Executables whose released flows were already logged; bounded so a
+    /// long session cannot grow it without limit.
+    private let underlayProviderLogAccess = NSLock()
+    private var loggedUnderlayProviders = Set<String>()
     private let engineQueue = DispatchQueue(
         label: XDialBuildIdentity.queueLabelPrefix
             + ".transparent-proxy.engine",
@@ -172,9 +178,23 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
     private let applicationAttribution =
         ProviderApplicationAttributionLedger()
     private let traffic = ProviderTrafficLedger()
+    /// Host-reported power / Underlay gate for Line-local recovery. Applied
+    /// outside `engineQueue` so a sleep report is never queued behind a start
+    /// or a Switch preparation.
+    private let lineRecoveryConditions = LineRecoveryConditionsRelay()
+    /// Only touched on `engineQueue`.
+    private lazy var localSOCKSShare = LocalSOCKSShareListener(
+        queueLabel: XDialBuildIdentity.queueLabelPrefix
+            + ".transparent-proxy.local-socks-share",
+        logger: logger
+    ) { [weak self] connection in
+        self?.acceptLocalSOCKSShareConnection(connection)
+    }
 
     private var runtime: EmbeddedSingBoxRuntime?
     private var session: EmbeddedSingBoxRuntime.Session?
+    /// 本 Provider 会话的入口，来自启动报告；场景切换不改变它。
+    private var ingress = ConnectionIngress.system
     private var reporter: ConnectionTransactionReporter?
     private var settingsCommitted = false
     private var settingsCommitInFlight = false
@@ -192,6 +212,14 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
     /// source lease is gone, so a third generation can never accumulate.
     private var retainedSourceRetirementPending = false
     private var retainedSourceRetirementRetryCount = 0
+    /// Host-provided opaque default-path identity of the committed
+    /// generation's Underlay snapshot. `nil` (older host) never proves that
+    /// the path is unchanged. Only touched on `engineQueue`.
+    private var committedUnderlayPathIdentity: String?
+    /// At most one source generation whose TCP flows outlive a same-path
+    /// network-epoch commit. Only touched on `engineQueue`.
+    private var sourceRetention = ScenarioSwitchSourceRetention()
+    private var retainedSourceFlows = ProviderRelayDrain.empty
 
     override func startProxy(
         options: [String: Any]?,
@@ -250,6 +278,12 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
             interfacesJSON: interfacesJSON,
             systemDNSJSON: systemDNSJSON
         )
+        // Optional: only a later same-path network-epoch Switch consults it.
+        let underlayPathIdentity =
+            (options?[Self.underlayPathIdentityOption] as? String)
+                .flatMap {
+                    HostUnderlayIdentity.isValidPathIdentity($0) ? $0 : nil
+                }
 #if DEBUG
         let debugFailureStage =
             options?[Self.debugFailureStageOption] as? String
@@ -260,6 +294,8 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         cancellationLock.unlock()
         outboundProbeGate.invalidate()
         generation = transactionID
+        ingress = initialReport.ingress
+        let ingress = ingress
         traffic.reset(transactionID: transactionID)
         let generation = generation
         engineQueue.async { [weak self] in
@@ -284,6 +320,7 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
             }
             let runtime = EmbeddedSingBoxRuntime(
                 logger: self.logger,
+                lineRecoveryConditions: self.lineRecoveryConditions,
                 onFatalError: { [weak self] error in
                     self?.handleFatalError(error)
                 }
@@ -297,6 +334,9 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
             self.pendingCommitAbort = nil
             self.retainedSourceRetirementPending = false
             self.retainedSourceRetirementRetryCount = 0
+            self.committedUnderlayPathIdentity = underlayPathIdentity
+            self.sourceRetention = ScenarioSwitchSourceRetention()
+            self.retainedSourceFlows = .empty
             do {
 #if DEBUG
                 if debugFailureStage == "rule-set" {
@@ -364,6 +404,23 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
                     throw injected
                 }
 #endif
+                if case .localSOCKS = ingress.mode,
+                   let port = ingress.localSOCKSPort {
+                    // 仅 SOCKS5：端口是这笔连接唯一的入口，监听失败即连接失败。
+                    let status = self.startLocalSOCKSIngress(port: port)
+                    guard status == .listening(port) else {
+                        let failure = ProviderError.localSOCKSListenFailed(
+                            port: port,
+                            code: status.code ?? "listener-failed"
+                        )
+                        reporter.fail(
+                            failure,
+                            code: "local-socks-listen-failed",
+                            taskID: "ingress:transparent-proxy"
+                        )
+                        throw failure
+                    }
+                }
                 let settings = self.networkSettings(for: session)
                 self.logger.notice(
                     "dns-capture-rules count=\(session.dnsCaptureDomains.count, privacy: .public) tailscale-records=\(session.tailscaleDNSRecordCount, privacy: .public) interface-scoped-exclusions=\(TransparentProxyNetworkRulePlan.interfaceScopedRemoteNetworks.count, privacy: .public)"
@@ -372,7 +429,7 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
                 let replacedRelays = self.relayRegistry.activate(
                     generation: generation,
                     endpoint: ProviderRelayEndpoint(
-                        port: session.port,
+                        relaySocketPath: session.relaySocketPath,
                         credentials: session.credentials,
                         applicationProcessCredentials:
                             session.applicationProcessCredentials
@@ -557,6 +614,7 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         activeCancellation?.cancel()
         cancellationLock.unlock()
         engineQueue.async {
+            self.localSOCKSShare.stop()
             let runtime = self.runtime
             let reporter = self.reporter
             self.session = nil
@@ -635,15 +693,105 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         }
     }
 
+    /// 在 engineQueue 上同步等待监听结果；超时由监听器自身的 ready 期限兜底。
+    private func startLocalSOCKSIngress(port: UInt16) -> LocalSOCKSShareStatus {
+        let done = DispatchSemaphore(value: 0)
+        var result = LocalSOCKSShareStatus.failed(port, code: "listener-timeout")
+        localSOCKSShare.configure(port: port) { status in
+            result = status
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + 8)
+        return result
+    }
+
+    private func handleLocalSOCKSShare(_ data: Data, completion: @escaping (Data?) -> Void) {
+        guard data.count <= 4096,
+              let request = try? JSONDecoder().decode(LocalSOCKSShareRequest.self, from: data) else {
+            completion(nil)
+            return
+        }
+        engineQueue.async { [weak self] in
+            guard let self else { completion(nil); return }
+            func reply(_ code: String, _ status: LocalSOCKSShareStatus? = nil) {
+                completion(try? JSONEncoder().encode(LocalSOCKSShareResponse(
+                    requestID: request.requestID, transactionID: request.transactionID,
+                    code: code, status: status)))
+            }
+            if let code = LocalSOCKSSharePolicy.rejection(request: request,
+                transactionID: self.generation,
+                committed: self.settingsCommitted && !self.settingsCommitInFlight
+                    && !self.rollbackInProgress && self.runtime != nil && self.session != nil) {
+                reply(code)
+                return
+            }
+            // 仅 SOCKS5 的端口属于连接事务，只能经重连改变。
+            guard self.ingress.takesOverSystem else {
+                reply("local-socks-ingress")
+                return
+            }
+            self.localSOCKSShare.configure(port: request.port) { reply("ok", $0) }
+        }
+    }
+
+    private func handleLineRecoveryConditions(_ data: Data, completion: @escaping (Data?) -> Void) {
+        guard let receipt = lineRecoveryConditions.receive(data) else {
+            completion(nil)
+            return
+        }
+        let conditions = receipt.conditions
+        logger.notice(
+            "line-recovery-conditions asleep=\(conditions.systemAsleep, privacy: .public) underlay-usable=\(conditions.underlayUsable, privacy: .public) sequence=\(conditions.sequence, privacy: .public) code=\(receipt.response.code, privacy: .public)"
+        )
+        completion(try? JSONEncoder().encode(receipt.response))
+    }
+
+    /// 本机 SOCKS5 连接按接入时刻取得当前 generation 的会话入口，与系统 flow 一样
+    /// 登记在 relay registry 中：切换后旧连接有界排空，停止或回滚时一并关闭。
+    private func acceptLocalSOCKSShareConnection(_ connection: NWConnection) {
+        guard let reservation = relayRegistry.reserve() else {
+            connection.forceCancel()
+            return
+        }
+        let handle = LocalSOCKSShareRelay.makeHandle(
+            client: connection,
+            relaySocketPath: reservation.endpoint.relaySocketPath,
+            credentials: reservation.endpoint.credentials,
+            trialID: reservation.generation,
+            traffic: traffic,
+            logger: logger
+        )
+        guard relayRegistry.attach(handle, to: reservation) else {
+            handle.cancel(with: AppProxyFlowCloseError.aborted)
+            return
+        }
+        if !handle.start(onFinish: { [weak self] in
+            self?.relayRegistry.finish(reservation)
+        }) {
+            relayRegistry.finish(reservation)
+            handle.cancel(with: AppProxyFlowCloseError.aborted)
+        }
+    }
+
     override func handleAppMessage(
         _ messageData: Data,
         completionHandler: ((Data?) -> Void)?
     ) {
         guard let completionHandler else { return }
-        if let header = try? JSONSerialization.jsonObject(with: messageData) as? [String: Any],
-           header["kind"] as? String == "tailscale-control" {
-            handleTailscaleControl(messageData, completion: completionHandler)
-            return
+        if let header = try? JSONSerialization.jsonObject(with: messageData) as? [String: Any] {
+            switch header["kind"] as? String {
+            case "tailscale-control":
+                handleTailscaleControl(messageData, completion: completionHandler)
+                return
+            case LocalSOCKSShareRequest.kind:
+                handleLocalSOCKSShare(messageData, completion: completionHandler)
+                return
+            case ProviderLineRecoveryConditions.kind:
+                handleLineRecoveryConditions(messageData, completion: completionHandler)
+                return
+            default:
+                break
+            }
         }
         if Self.isScenarioSwitchMessage(messageData) {
             handleScenarioSwitchMessage(
@@ -1161,6 +1309,7 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
             ),
             initialCandidate.transactionID == targetTransactionID,
             initialCandidate.state == .planning,
+            initialCandidate.ingress == ingress,
             let networkSnapshot = switchNetworkSnapshot(from: request),
             let runtime,
             let sourceSession = session,
@@ -1182,6 +1331,12 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
                 completionHandler: completionHandler
             )
             return
+        }
+        // Latest-wins: a retained source ends before a successor candidate
+        // may borrow Line leases, so the pool never holds a third generation.
+        // Libbox's Prepare independently refuses while a source is retained.
+        if sourceRetention.holdsSource {
+            endSourceRetention(token: nil, reason: .successorCandidate)
         }
         guard retireRetainedSourceIfNeeded(
             runtime,
@@ -1377,7 +1532,7 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
 
         let candidateSession = prepared.session
         let candidateEndpoint = ProviderRelayEndpoint(
-            port: candidateSession.port,
+            relaySocketPath: candidateSession.relaySocketPath,
             credentials: candidateSession.credentials,
             applicationProcessCredentials:
                 candidateSession.applicationProcessCredentials
@@ -1579,10 +1734,29 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
 
         // CommitPreparedSwitch atomically adopted B while retaining A, then
         // the operation gate published B before a terminal stop/fatal could
-        // deactivate the relay registry. A now exists only for this drain.
+        // deactivate the relay registry. A now exists only for its relays.
+        let sourceGeneration = generation
+        let sourceReport = sourceReporter.currentReport()
+        let sourceDrainDecision = ScenarioSwitchSourceDrainPolicy.decide(
+            ScenarioSwitchSourceDrainFacts(
+                networkEpochSwitch:
+                    operation.request.networkEpochID != nil,
+                sourceScenarioID: sourceReport?.scenario.id ?? "",
+                targetScenarioID: committedReport.scenario.id,
+                sourceConfigurationFingerprint:
+                    sourceReport?.configurationFingerprint ?? "",
+                targetConfigurationFingerprint:
+                    committedReport.configurationFingerprint,
+                sourcePathIdentity: committedUnderlayPathIdentity,
+                targetPathIdentity:
+                    operation.request.underlayPathIdentity
+            )
+        )
         session = prepared.session
         reporter = candidateReporter
         generation = candidateReporter.transactionID
+        committedUnderlayPathIdentity =
+            operation.request.underlayPathIdentity
         settingsCommitted = true
         outboundProbeGate.invalidate()
         traffic.reset(transactionID: generation)
@@ -1595,17 +1769,12 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         activeCancellation = operation.cancellation
         cancellationLock.unlock()
 
-        if !sourceDrain.wait(timeout: 1) {
-            sourceDrain.cancel()
-            if !sourceDrain.wait(timeout: 1) {
-                logger.error(
-                    "scenario-switch-source-drain-timeout generation=\(self.generation, privacy: .public) flows=\(sourceDrain.count)"
-                )
-            }
-        }
-        retainedSourceRetirementPending = true
-        retainedSourceRetirementRetryCount = 0
-        _ = retireRetainedSourceIfNeeded(runtime, scheduleRetry: true)
+        finishSourceHandoff(
+            sourceDrain,
+            decision: sourceDrainDecision,
+            sourceGeneration: sourceGeneration,
+            runtime: runtime
+        )
 
         do {
             _ = try candidateReporter.persistCommittedCandidate()
@@ -1804,6 +1973,12 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         let settings = NETransparentProxyNetworkSettings(
             tunnelRemoteAddress: "127.0.0.1"
         )
+        guard ingress.takesOverSystem else {
+            // 仅 SOCKS5：不捕获任何系统 flow 或 DNS，流量只从本机端口进入。
+            settings.includedNetworkRules = []
+            settings.excludedNetworkRules = []
+            return settings
+        }
         settings.includedNetworkRules = session.dnsCaptureDomains.map {
             domain in
             NENetworkRule(
@@ -1848,6 +2023,102 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         // candidate before the serial preparation queue admits a successor.
         scenarioSwitchCancellationQueue.sync {
             runtime.abortPreparedSwitch()
+        }
+    }
+
+    /// Ends the source generation's relays after B's irreversible commit. New
+    /// flows already go to B. Associations (UDP) always take the bounded
+    /// handoff and re-associate with B; flows (TCP, local SOCKS5) are kept on
+    /// A only when `decision` proves the path and configuration unchanged.
+    private func finishSourceHandoff(
+        _ sourceDrain: ProviderRelayDrain,
+        decision: ScenarioSwitchSourceDrainDecision,
+        sourceGeneration: String,
+        runtime: EmbeddedSingBoxRuntime
+    ) {
+        guard case let .retainFlows(limit) = decision else {
+            drainSourceRelays(sourceDrain)
+            retireSourceGeneration(runtime)
+            return
+        }
+        drainSourceRelays(sourceDrain.subset(owning: .association))
+        let flows = sourceDrain.subset(owning: .flow)
+        guard let retained = sourceRetention.begin(
+            sourceGeneration: sourceGeneration,
+            committedGeneration: generation,
+            flowCount: flows.unfinishedCount,
+            limit: limit
+        ) else {
+            drainSourceRelays(flows)
+            retireSourceGeneration(runtime)
+            return
+        }
+        retainedSourceFlows = flows
+        logger.notice(
+            "scenario-switch-source-retained generation=\(self.generation, privacy: .public) source=\(sourceGeneration, privacy: .public) flows=\(retained.flowCount, privacy: .public) limit-seconds=\(Int(limit), privacy: .public)"
+        )
+        let token = retained.token
+        engineQueue.asyncAfter(deadline: .now() + limit) { [weak self] in
+            self?.endSourceRetention(token: token, reason: .limitReached)
+        }
+        flows.notifyWhenFinished(queue: engineQueue) { [weak self] in
+            self?.endSourceRetention(token: token, reason: .flowsFinished)
+        }
+    }
+
+    private func drainSourceRelays(_ drain: ProviderRelayDrain) {
+        let grace = ScenarioSwitchSourceDrainPolicy.handoffGrace
+        guard !drain.wait(timeout: grace) else { return }
+        drain.cancel()
+        if !drain.wait(timeout: grace) {
+            logger.error(
+                "scenario-switch-source-drain-timeout generation=\(self.generation, privacy: .public) flows=\(drain.count)"
+            )
+        }
+    }
+
+    private func retireSourceGeneration(_ runtime: EmbeddedSingBoxRuntime) {
+        retainedSourceRetirementPending = true
+        retainedSourceRetirementRetryCount = 0
+        _ = retireRetainedSourceIfNeeded(runtime, scheduleRetry: true)
+    }
+
+    /// Ends the retained source at most once. Natural completion and the hard
+    /// limit retire it here; a successor candidate marks it for the
+    /// retirement its Prepare performs next; stop leaves teardown to rollback.
+    private func endSourceRetention(
+        token: UUID?,
+        reason: ScenarioSwitchSourceRetention.EndReason
+    ) {
+        let ended: ScenarioSwitchSourceRetention.Retained?
+        if let token {
+            ended = sourceRetention.end(token: token)
+        } else {
+            ended = sourceRetention.endCurrent()
+        }
+        guard let ended else { return }
+        let flows = retainedSourceFlows
+        retainedSourceFlows = .empty
+        let remaining = flows.unfinishedCount
+        if remaining > 0 {
+            flows.cancel()
+            if reason != .stopped,
+               !flows.wait(
+                timeout: ScenarioSwitchSourceDrainPolicy.handoffGrace
+               ) {
+                logger.error(
+                    "scenario-switch-retained-source-drain-timeout generation=\(self.generation, privacy: .public) flows=\(remaining, privacy: .public)"
+                )
+            }
+        }
+        logger.notice(
+            "scenario-switch-retained-source-ended generation=\(self.generation, privacy: .public) source=\(ended.sourceGeneration, privacy: .public) reason=\(reason.rawValue, privacy: .public) retained=\(ended.flowCount, privacy: .public) cancelled=\(remaining, privacy: .public)"
+        )
+        guard reason != .stopped else { return }
+        retainedSourceRetirementPending = true
+        retainedSourceRetirementRetryCount = 0
+        if reason != .successorCandidate, let runtime {
+            _ = retireRetainedSourceIfNeeded(runtime, scheduleRetry: true)
         }
     }
 
@@ -1969,8 +2240,13 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
     }
 
     override func handleNewFlow(_ flow: NEAppProxyFlow) -> Bool {
-        // Transparent Proxy 返回 false 会让系统按原网络路径放行。只允许在启动前或显式
-        // 停止后的无会话窗口这样做；active 会话内的 TCP/UDP 转发失败必须由 relay 关流。
+        // Transparent Proxy 返回 false 会让系统按原网络路径放行。只有两种情况这样做：
+        // 另一个 Network Extension provider 自己的 flow 属于 Underlay，任何时候都放行；
+        // 其余 flow 只在启动前或显式停止后的无会话窗口放行，active 会话内的 TCP/UDP
+        // 转发失败必须由 relay 关流。
+        if isUnderlayProviderFlow(flow) {
+            return false
+        }
         let reservation: ProviderRelayRegistry<
             ProviderRelayEndpoint
         >.Reservation
@@ -1996,7 +2272,7 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         if let tcpFlow = flow as? NEAppProxyTCPFlow {
             handle = TCPFlowSOCKSRelay.makeHandle(
                 flow: tcpFlow,
-                socksPort: reservation.endpoint.port,
+                relaySocketPath: reservation.endpoint.relaySocketPath,
                 credentials: credentials,
                 trialID: reservation.generation,
                 traffic: traffic,
@@ -2048,11 +2324,15 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         credentials: SOCKSCredentials
     ) -> UDPFlowSOCKSRelay.AssociationTicket {
         UDPFlowSOCKSRelay.AssociationTicket(
-            socksPort: reservation.endpoint.port,
+            relaySocketPath: reservation.endpoint.relaySocketPath,
             credentials: credentials,
             generation: reservation.generation,
             attach: { [weak self] handle in
-                self?.relayRegistry.attach(handle, to: reservation) ?? false
+                self?.relayRegistry.attach(
+                    handle,
+                    to: reservation,
+                    owning: .association
+                ) ?? false
             },
             finish: { [weak self] in
                 self?.relayRegistry.finish(reservation)
@@ -2175,6 +2455,59 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
             return nil
         }
         return (executablePath as NSString).standardizingPath
+    }
+
+    private func isUnderlayProviderFlow(_ flow: NEAppProxyFlow) -> Bool {
+        let auditToken = flow.metaData.sourceAppAuditToken
+        let executablePath = Self.applicationExecutablePath(
+            auditToken: auditToken
+        )
+        guard UnderlayProviderFlowPolicy.isUnderlayProvider(
+            executablePath: executablePath,
+            entitlementValue: {
+                Self.networkExtensionEntitlement(auditToken: auditToken)
+            }
+        ), let executablePath else {
+            return false
+        }
+        underlayProviderLogAccess.lock()
+        let firstSighting = loggedUnderlayProviders.count < 64
+            && loggedUnderlayProviders.insert(executablePath).inserted
+        underlayProviderLogAccess.unlock()
+        if firstSighting {
+            let processName = URL(fileURLWithPath: executablePath)
+                .lastPathComponent
+            logger.notice(
+                "underlay-provider-flow released process=\(processName, privacy: .public)"
+            )
+        }
+        return true
+    }
+
+    /// Reads the flow process's Network Extension entitlement from the
+    /// kernel's code-signing state for that exact audit token.
+    private static func networkExtensionEntitlement(
+        auditToken: Data?
+    ) -> Any? {
+        guard
+            let auditToken,
+            auditToken.count == MemoryLayout<audit_token_t>.size
+        else {
+            return nil
+        }
+        var token = audit_token_t()
+        _ = withUnsafeMutableBytes(of: &token) { destination in
+            auditToken.copyBytes(to: destination)
+        }
+        guard let task = SecTaskCreateWithAuditToken(nil, token) else {
+            return nil
+        }
+        return SecTaskCopyValueForEntitlement(
+            task,
+            UnderlayProviderFlowPolicy.networkExtensionEntitlement
+                as CFString,
+            nil
+        )
     }
 
     private static func reject(_ flow: NEAppProxyFlow) {
@@ -2516,6 +2849,7 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         completion: @escaping () -> Void
     ) {
         outboundProbeGate.invalidate()
+        localSOCKSShare.stop()
         let relayDrain =
             initialRelayDrain ?? relayRegistry.deactivateCurrent()
         guard !rollbackInProgress else {
@@ -2525,6 +2859,10 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         rollbackInProgress = true
         retainedSourceRetirementPending = false
         retainedSourceRetirementRetryCount = 0
+        // The registry teardown above already cancelled every generation's
+        // relays; Libbox Stop closes the retained source Box with the rest.
+        endSourceRetention(token: nil, reason: .stopped)
+        committedUnderlayPathIdentity = nil
         rollbackCompletions = [completion]
         reporter.beginRollback(error, code: code)
 
@@ -2913,6 +3251,7 @@ private enum ProviderError: Error {
     case scenarioSwitchRestoreTimedOut
     case scenarioSwitchRestoreFailed
     case scenarioSwitchRetirementPending
+    case localSOCKSListenFailed(port: UInt16, code: String)
 #if DEBUG
     case debugInjected(String)
 #endif
@@ -2930,7 +3269,7 @@ extension ProviderError: LocalizedError {
         case .invalidUnderlaySnapshot:
             "XDial 启动前的系统网络快照无效"
         case .deallocated:
-            "XDial 网络扩展已经退出"
+            "\(XDialBuildIdentity.transparentProxyDisplayName) 已经退出"
         case .rollbackTimedOut:
             "XDial 回滚未能在 5 秒内完成"
         case let .relayDrainTimedOut(count):
@@ -2957,6 +3296,10 @@ extension ProviderError: LocalizedError {
             "无法恢复原场景的系统网络设置"
         case .scenarioSwitchRetirementPending:
             "上一场景仍在释放，暂不能准备下一次切换"
+        case let .localSOCKSListenFailed(port, code):
+            code == "address-in-use"
+                ? "本机 SOCKS5 端口 \(port) 已被其他程序占用"
+                : "无法监听本机 SOCKS5 端口 \(port)（\(code)）"
 #if DEBUG
         case let .debugInjected(stage):
             "Debug 注入失败（\(stage)）"

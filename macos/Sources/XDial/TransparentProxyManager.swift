@@ -53,6 +53,8 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
 
     var statusHandler: StatusHandler?
     var reportHandler: ReportHandler?
+    /// 完整连接开始时读取一次；场景切换不读取，沿用已提交连接的入口。
+    var connectionIngress: () -> ConnectionIngress = { .system }
     var scenarioSwitchHandler: ScenarioSwitchHandler?
     var activationStatusHandler: ActivationStatusHandler?
     var underlayChangeHandler: ((String, Bool) -> Void)?
@@ -63,10 +65,8 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
             currentTransactionID: currentTransactionID,
             automaticReconnectInProgress:
                 automaticReconnectInProgress,
-            reconnectTransactionID:
-                automaticReconnectTransactionID,
-            networkExtensionSessionTransactionID:
-                networkExtensionSessionTransactionID
+            attemptTransactionID:
+                automaticReconnectTransactionID
         )
     }
 
@@ -82,11 +82,18 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
     private var deactivationRequest: OSSystemExtensionRequest?
     private var deactivationCompletion:
         ((Result<Void, Error>) -> Void)?
-    private var startAttemptID: UUID?
+    private var startAttempt: NetworkExtensionStartAttempt?
     private var startIntentID: UUID?
     private var currentTransactionID: String?
+    /// Transactions this Host process began or adopted. Only transactions
+    /// outside this set can be leftovers of an earlier Host process.
+    private var hostOwnedTransactionIDs = Set<String>()
     private var currentTransactionSeedJSON: String?
     private var reportPollTimer: Timer?
+    /// Follows the Provider's report of a committed session, see
+    /// `CommittedReportRefreshPolicy`.
+    private var committedReportRefreshTimer: Timer?
+    private var committedReportProbeInFlight = false
     private var recoveringTransactionID: String?
     private var requestedProfileJSON: String?
     private var activeUnderlay: HostUnderlaySnapshot?
@@ -95,22 +102,51 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
     private var automaticReconnectInProgress = false
     private var automaticReconnectTrigger: AutomaticReconnectTrigger?
     private var pendingInitialRetryTrigger: AutomaticReconnectTrigger?
+    /// The open recovery attempt's own transaction; nil while no attempt is
+    /// open, and never the transaction which opened recovery.
     private var automaticReconnectTransactionID: String?
-    private var networkExtensionSessionTransactionID: String?
+    /// The last transaction whose outcome a recovery step consumed.
+    private var consumedRecoveryTransactionID: String?
+    /// A transaction whose session the Host stopped for its start budget;
+    /// its outcome is worded as a start timeout, while retry and incident
+    /// classification still follow the code in its report.
+    private var budgetStoppedTransactionID: String?
     private let automaticReconnectRetryPolicy =
         AutomaticReconnectRetryPolicy()
-    private lazy var automaticReconnectAttemptBudget =
-        AutomaticReconnectAttemptBudget(
+    /// Full-recovery budgets keyed by recovery epoch, parking, grants and
+    /// the slow tail. The manager owns its timers and Underlay snapshots.
+    private lazy var automaticRecoveryLedger = AutomaticRecoveryLedger(
+        policy: AutomaticRecoveryLedger.Policy(
             maxAttempts: automaticReconnectRetryPolicy.maxAttempts
         )
+    )
     private var automaticReconnectPreparationGate =
         AutomaticReconnectPreparationGate()
     private var automaticReconnectRetryWorkItem: DispatchWorkItem?
     private var automaticReconnectRetryToken: UUID?
     private var automaticReconnectRetryAt: Date?
-    private var automaticReconnectRetryAttempt: Int?
+    /// The scheduled (not yet started) attempt.
+    private var automaticReconnectRetryKind: AutomaticRecoveryAttemptKind?
+    /// The attempt whose connection transaction is running; nil while the
+    /// failure that opened the recovery episode is being handled.
+    private var automaticReconnectAttemptKind: AutomaticRecoveryAttemptKind?
     private var automaticReconnectRetryFailedTransactionID: String?
+    /// Only the transaction the current recovery step waits for may decide
+    /// it; stray status callbacks re-reading an older journal report cannot.
+    private var automaticRecoveryOutcomeGate = AutomaticRecoveryOutcomeGate()
+    /// Parked recovery keeps a read-only Underlay observer. It is separate
+    /// from the committed session's monitor: Network Extension status
+    /// callbacks stop that one, and XDial's own attempts stop this one.
+    private var parkedUnderlayMonitor: HostUnderlayMonitor?
+    /// The Underlay the parked epoch was decided on.
+    private var parkedUnderlay: HostUnderlaySnapshot?
+    private var parkedRecoveryTrigger: AutomaticReconnectTrigger?
+    private var parkedUnderlayCaptureToken: UUID?
+    private var parkedTailWorkItem: DispatchWorkItem?
+    private var parkedTailAt: Date?
+    private var deferredGrantWorkItem: DispatchWorkItem?
     private var powerLifecycleGate = SystemSleepNetworkEpochGate()
+    private let lineRecoveryConditions = LineRecoveryConditionsPublisher()
     private var automaticReconnectUnderlayWaitEvidence:
         HostUnderlayCaptureEvidence?
     private var stableConnectionResetWorkItem: DispatchWorkItem?
@@ -132,20 +168,55 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
 
     private override init() {
         super.init()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(applicationWillTerminate(_:)),
+            name: NSApplication.willTerminateNotification,
+            object: nil
+        )
+        lineRecoveryConditions.start { [weak self] conditions, completion in
+            guard let self else { return completion(.providerNotConnected) }
+            self.sendLineRecoveryConditions(conditions, completion: completion)
+        }
     }
 
     var automaticReconnectState: AutomaticReconnectRuntimeState {
-        AutomaticReconnectRuntimeState(
+        let retryAttempt: Int?
+        if case let .budget(number)? = automaticReconnectRetryKind {
+            retryAttempt = number
+        } else {
+            retryAttempt = nil
+        }
+        return AutomaticReconnectRuntimeState(
             inProgress: automaticReconnectInProgress,
             trigger: automaticReconnectTrigger,
-            attemptsUsed: automaticReconnectAttemptBudget.attemptsUsed,
+            attemptsUsed: automaticRecoveryLedger.attemptsUsed,
             maxAttempts: automaticReconnectRetryPolicy.maxAttempts,
             stableResetAt: stableConnectionResetAt,
             retryAt: automaticReconnectRetryAt,
-            retryAttempt: automaticReconnectRetryAttempt,
+            retryAttempt: retryAttempt,
             underlayWaitEvidence:
-                automaticReconnectUnderlayWaitEvidence
+                automaticReconnectUnderlayWaitEvidence,
+            parked: isAutomaticRecoveryParked,
+            attemptKind: (
+                automaticReconnectRetryKind
+                    ?? automaticReconnectAttemptKind
+            )?.name,
+            tailAttemptAt: parkedTailAt,
+            recovery: automaticRecoveryLedger.projection(at: Date())
         )
+    }
+
+    /// Recovery exhausted its budget with a network-related failure and is
+    /// waiting for a settled network change, a wake, its slow tail or the
+    /// user. The runtime is disconnected with takeover removed.
+    var isAutomaticRecoveryParked: Bool {
+        automaticRecoveryLedger.isParked && !automaticReconnectInProgress
+    }
+
+    var parkedRecoveryScenarioID: String? {
+        guard automaticRecoveryLedger.isParked else { return nil }
+        return automaticRecoveryLedger.parking?.epoch.scenarioID
     }
 
     var scenarioSwitchProjection: HostScenarioSwitchProjection? {
@@ -192,7 +263,11 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
             NotificationCenter.default.removeObserver(statusObserver)
         }
         reportPollTimer?.invalidate()
+        committedReportRefreshTimer?.invalidate()
         underlayMonitor?.cancel()
+        parkedUnderlayMonitor?.cancel()
+        parkedTailWorkItem?.cancel()
+        deferredGrantWorkItem?.cancel()
         automaticReconnectRetryWorkItem?.cancel()
         stableConnectionResetWorkItem?.cancel()
         activeScenarioSwitch?.timeoutWorkItem?.cancel()
@@ -223,21 +298,37 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         let failureStage: String? = nil
 #endif
         let intentID = UUID()
+        // A new connection supersedes a parked recovery. A user connection is
+        // also a new intent with a fresh budget; an automatic one keeps the
+        // budget of whatever epoch its failure will be decided in.
+        if let incidentID = activeReconnectIncidentID {
+            ReconnectIncidentJournal.finish(
+                incidentID: incidentID,
+                outcome: "superseded",
+                code: automaticRetryTrigger == nil
+                    ? AutomaticRecoveryGrantReason.userConnect.rawValue
+                    : AutomaticReconnectTrigger.automaticConnection.rawValue
+            )
+        }
+        clearParkedRecovery()
+        if automaticRetryTrigger == nil {
+            automaticRecoveryLedger.noteUserConnection(at: Date())
+        }
         startIntentID = intentID
         requestedProfileJSON = profileJSON
         automaticReconnectInProgress = false
         automaticReconnectTrigger = nil
+        automaticReconnectAttemptKind = nil
         pendingInitialRetryTrigger = automaticRetryTrigger
         automaticReconnectTransactionID = nil
         automaticReconnectUnderlayWaitEvidence = nil
-        networkExtensionSessionTransactionID = nil
         connectedSessionTransactionID = nil
         activeReconnectIncidentID = nil
         stableResetIncidentID = nil
         cancelStableConnectionReset()
         cancelAutomaticReconnectRetry(resetAttempts: false)
         stopUnderlayMonitoring()
-        startAttemptID = nil
+        withdrawPendingStart()
         publishRuntimeStatus("connecting", error: nil)
         updateReport(transactionID: transactionID) {
             $0.updateTask(id: "underlay:system", state: .running)
@@ -247,6 +338,7 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
             guard self.startIntentID == intentID else { return }
             switch snapshotResult {
             case let .success(snapshot):
+                self.latestCapturedUnderlay = snapshot
                 self.updateReport(transactionID: transactionID) {
                     $0.updateTask(id: "underlay:system", state: .ready)
                     $0.setState(.preparing)
@@ -296,6 +388,9 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
             sourceReport.transactionID == currentTransactionID,
             sourceReport.state == .committed,
             !sourceReport.systemTakeoverRemoved,
+            // Only a proven session is a switch source; during recovery the
+            // attempt must prove its own transaction first.
+            connectedSessionTransactionID == sourceReport.transactionID,
             manager?.connection.status == .connected
         else {
             completion(.failure(ManagerError.scenarioSwitchUnavailable))
@@ -320,9 +415,11 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
 
         let requestID = UUID().uuidString
         let targetTransactionID = UUID().uuidString
+        hostOwnedTransactionIDs.insert(targetTransactionID)
         let targetReport = ConnectionReport(
             transactionID: targetTransactionID,
-            plan: plan
+            plan: plan,
+            ingress: sourceReport.ingress
         )
         let targetReportJSON: String
         do {
@@ -545,7 +642,8 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
             underlayDefaultIndex: underlay.defaultInterface.index,
             systemDNSJSON: underlay.systemDNSJSON,
             refreshLineRuntimes: active.refreshLineRuntimes,
-            networkEpochID: active.networkEpochID
+            networkEpochID: active.networkEpochID,
+            underlayPathIdentity: underlay.pathIdentity
         )
         sendScenarioSwitchMessage(request) { [weak self] switchResult in
             self?.finishScenarioSwitch(
@@ -857,6 +955,10 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                 activeScenarioSwitch = nil
                 active.timeoutWorkItem?.cancel()
                 active.reconciliationWorkItem?.cancel()
+                recordScenarioSwitch(
+                    active, status: "interrupted", activeTransactionID: "",
+                    code: "user-disconnected", message: nil
+                )
                 active.completionGate.finish(.failure(
                     ManagerError.scenarioSwitchCancelled
                 ))
@@ -874,11 +976,14 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         latestCapturedUnderlay = nil
         automaticReconnectInProgress = false
         automaticReconnectTrigger = nil
+        automaticReconnectAttemptKind = nil
         pendingInitialRetryTrigger = nil
         automaticReconnectTransactionID = nil
         automaticReconnectUnderlayWaitEvidence = nil
-        networkExtensionSessionTransactionID = nil
         connectedSessionTransactionID = nil
+        // Explicit disconnect (and quit, which stops through here) ends a
+        // parked recovery immediately together with its observer and timers.
+        clearParkedRecovery()
         if let incidentID = activeReconnectIncidentID {
             ReconnectIncidentJournal.finish(
                 incidentID: incidentID,
@@ -892,7 +997,7 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         cancelStableConnectionReset()
         cancelAutomaticReconnectRetry(resetAttempts: false)
         stopUnderlayMonitoring()
-        startAttemptID = nil
+        withdrawPendingStart()
         publishRuntimeStatus("disconnecting", error: nil)
         if let manager {
             // 正常退出发生在 NSApplication 的嵌套 RunLoop 中。此时再调用
@@ -908,13 +1013,22 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                 self.publishFailure(error)
             case .success(nil):
                 self.manager = nil
-                self.networkExtensionSessionTransactionID = nil
                 self.finishOrphanedTransactionIfNeeded()
                 self.publishRuntimeStatus("disconnected", error: nil)
             case let .success(manager?):
                 self.stopLoadedManager(manager)
             }
         }
+    }
+
+    /// Closes an open start attempt. Its session may still read inactive
+    /// because the system has not acted on the start yet, so the start is
+    /// withdrawn with a stop as well; stopping an inactive session is a no-op
+    /// otherwise.
+    private func withdrawPendingStart() {
+        guard startAttempt != nil else { return }
+        startAttempt = nil
+        manager?.connection.stopVPNTunnel()
     }
 
     private func stopLoadedManager(
@@ -964,15 +1078,29 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
             guard let self else { return }
             switch result {
             case let .failure(error):
+                // A failed preferences read says nothing about the session
+                // of an open start attempt; its own checks bound it.
+                guard self.startAttempt == nil else {
+                    self.publishRuntimeStatus(
+                        self.lastPublishedRuntimeStatus,
+                        error: nil
+                    )
+                    return
+                }
                 self.publishFailure(error)
             case .success(nil):
                 self.manager = nil
-                self.networkExtensionSessionTransactionID = nil
                 self.finishOrphanedTransactionIfNeeded()
                 self.publishRuntimeStatus("disconnected", error: nil)
-            case let .success(manager?):
+            case let .success(loaded?):
+                // An open start attempt is judged through the instance that
+                // started it. Nothing guarantees that separately loaded
+                // instances see the same session's changes at the same time.
+                let manager = self.startAttempt == nil
+                    ? loaded
+                    : self.manager ?? loaded
                 self.installStatusObserver(for: manager)
-                if self.reconcileInterruptedTransactionIfNeeded(
+                if self.reconcilePersistedTransactionIfNeeded(
                     manager
                 ) {
                     return
@@ -984,15 +1112,27 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
 
     func noteSystemWake() {
         powerLifecycleGate.noteSystemDidWake()
+        lineRecoveryConditions.noteSystemDidWake()
         underlayMonitor?.noteSystemWake()
+        parkedUnderlayMonitor?.noteSystemWake()
         resumeAutomaticReconnectRetryAfterWake()
+        armParkedTailTimer()
+        scheduleDeferredGrantIfNeeded()
     }
 
     func noteSystemSleep() {
         powerLifecycleGate.noteSystemWillSleep()
+        lineRecoveryConditions.noteSystemWillSleep()
         underlayMonitor?.noteSystemSleep()
+        parkedUnderlayMonitor?.noteSystemSleep()
         automaticReconnectRetryWorkItem?.cancel()
         automaticReconnectRetryWorkItem = nil
+        // Parked timers keep their due dates; no grant or attempt is made
+        // while asleep, and the full wake re-arms them.
+        parkedTailWorkItem?.cancel()
+        parkedTailWorkItem = nil
+        deferredGrantWorkItem?.cancel()
+        deferredGrantWorkItem = nil
     }
 
     private func checkExtensionReadiness(
@@ -1272,10 +1412,19 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                 publishFailure(ManagerError.missingTransaction)
                 return
             }
-            let attemptID = UUID()
-            startAttemptID = attemptID
+            // The attempt is judged through the instance that starts it; the
+            // status observer and later syncs follow the same one.
+            if self.manager !== manager {
+                installStatusObserver(for: manager)
+            }
+            let attempt = NetworkExtensionStartAttempt(
+                intentID: intentID,
+                transactionID: transactionID,
+                isRecoveryAttempt: automaticReconnectInProgress
+                    && automaticReconnectTransactionID == transactionID
+            )
+            startAttempt = attempt
             activeUnderlay = underlay
-            networkExtensionSessionTransactionID = transactionID
             do {
                 var options: [String: NSObject] = [
                     "profile": profileJSON as NSString,
@@ -1286,6 +1435,8 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                     "underlay_default_index":
                         NSNumber(value: underlay.defaultInterface.index),
                     "system_dns": underlay.systemDNSJSON as NSString,
+                    "underlay_path_identity":
+                        underlay.pathIdentity as NSString,
                     "transaction_id": transactionID as NSString,
                     "connection_report": connectionReport as NSString,
                 ]
@@ -1296,18 +1447,10 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                 }
 #endif
                 try manager.connection.startVPNTunnel(options: options)
-                monitorStartAttempt(
-                    manager,
-                    attemptID: attemptID,
-                    checksRemaining: 90
-                )
+                monitorStartAttempt(manager, attemptID: attempt.id)
             } catch {
-                if startAttemptID == attemptID {
-                    startAttemptID = nil
-                }
-                if networkExtensionSessionTransactionID ==
-                    transactionID {
-                    networkExtensionSessionTransactionID = nil
+                if startAttempt?.id == attempt.id {
+                    startAttempt = nil
                 }
                 publishFailure(error)
             }
@@ -1365,6 +1508,37 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
             case let .success(manager):
                 completion(.success(manager ?? NETransparentProxyManager()))
             }
+        }
+    }
+
+    /// Provider messages go through the manager this Host already holds.
+    /// Every `loadAllFromPreferences` returns new manager instances whose
+    /// `NETunnelProviderSession` outlives them and keeps receiving every change
+    /// of the same system session; loading once per message left about 5,000
+    /// of them in one Host process (2026-10-22), each change of the session's
+    /// last disconnect error then costing the main thread several seconds.
+    /// The session belongs to the configuration, not to one tunnel run;
+    /// requests that belong to a transaction name it and are checked against
+    /// the current one. Only a Host without a manager for this Provider loads
+    /// one.
+    private func withProviderMessageManager(
+        purpose: TransparentProxyManagerSelectionPurpose,
+        completion: @escaping (
+            Result<NETransparentProxyManager?, Error>
+        ) -> Void
+    ) {
+        guard
+            let manager,
+            (manager.protocolConfiguration as? NETunnelProviderProtocol)?
+                .providerBundleIdentifier == extensionIdentifier
+        else {
+            withExistingManager(purpose: purpose, completion: completion)
+            return
+        }
+        // Delivered later, like a preferences load, so callers keep their
+        // ordering against cancellation and timeouts.
+        DispatchQueue.main.async {
+            completion(.success(manager))
         }
     }
 
@@ -1446,7 +1620,7 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
             return
         }
 
-        withExistingManager { result in
+        withProviderMessageManager(purpose: .runtime) { result in
             switch result {
             case .failure:
                 completion(.failure(
@@ -1884,7 +2058,6 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         requestedProfileJSON = active.profileJSON
         currentTransactionID = report.transactionID
         currentTransactionSeedJSON = reportJSON
-        networkExtensionSessionTransactionID = report.transactionID
         connectedSessionTransactionID = report.transactionID
         do {
             try ConnectionReportJournal.write(report)
@@ -1895,14 +2068,9 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
             )
         }
         publishReport(report)
-        recordScenarioSwitch(
-            active,
-            status: "committed",
-            activeTransactionID: report.transactionID,
-            code: nil,
-            message: nil,
-            reusedLineIDs:
-                ConnectionReportRuntimeFacts.reusedLineIDs(report: report)
+        lastScenarioSwitchProjection = .committed(
+            sourceReport: active.sourceReport,
+            report: report
         )
         active.completionGate.finish(.success(report))
     }
@@ -1921,8 +2089,6 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         if let sourceReport {
             currentTransactionID = sourceReport.transactionID
             currentTransactionSeedJSON = sourceReportJSON
-            networkExtensionSessionTransactionID =
-                sourceReport.transactionID
             connectedSessionTransactionID = sourceReport.transactionID
             try? ConnectionReportJournal.write(sourceReport)
             publishReport(sourceReport)
@@ -1980,8 +2146,9 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         )
     }
 
-    /// 每次都从系统当前配置重新取得 connected manager/session。这里不缓存
-    /// `NETunnelProviderSession`，避免重连后把请求发给上一笔事务的连接对象。
+    /// 经已持有的 manager 发送（见 `withProviderMessageManager`）。请求与响应
+    /// 都带事务 ID，发给上一笔事务的请求由 `diagnosticsTransactionIsCurrent`
+    /// 和回包校验拒绝，不靠每次重新取得连接对象。
     func sendTailscaleControl(_ request: TailscaleControlRequest,
         completion: @escaping (Result<TailscaleControlResponse, Error>) -> Void) {
         let gate = HostCompletionGate(completion)
@@ -1992,7 +2159,7 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
             gate.finish(.failure(ProviderDiagnosticsHostError.timedOut))
         }
-        withExistingManager(purpose: .diagnostics) { result in
+        withProviderMessageManager(purpose: .diagnostics) { result in
             guard case let .success(manager?) = result,
                   manager.connection.status == .connected,
                   self.diagnosticsTransactionIsCurrent(request.transactionID),
@@ -2011,6 +2178,81 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                     gate.finish(.success(response))
                 }
             } catch { gate.finish(.failure(ProviderDiagnosticsHostError.sendFailed)) }
+        }
+    }
+
+    /// 本机 SOCKS5 共享只改变 Provider 持有的回环监听，不改变当前事务的
+    /// 规则、出口或系统接管；响应携带 Provider 的实际监听结果。
+    func sendLocalSOCKSShare(_ request: LocalSOCKSShareRequest,
+        completion: @escaping (Result<LocalSOCKSShareResponse, Error>) -> Void) {
+        let gate = HostCompletionGate(completion)
+        guard request.isValid, diagnosticsTransactionIsCurrent(request.transactionID),
+              let data = try? JSONEncoder().encode(request) else {
+            gate.finish(.failure(ProviderDiagnosticsHostError.transactionMismatch)); return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
+            gate.finish(.failure(ProviderDiagnosticsHostError.timedOut))
+        }
+        withProviderMessageManager(purpose: .diagnostics) { result in
+            guard case let .success(manager?) = result,
+                  manager.connection.status == .connected,
+                  self.diagnosticsTransactionIsCurrent(request.transactionID),
+                  let session = manager.connection as? NETunnelProviderSession else {
+                gate.finish(.failure(ProviderDiagnosticsHostError.notConnected)); return
+            }
+            do {
+                try session.sendProviderMessage(data) { raw in
+                    guard let raw, raw.count <= 4096,
+                          let response = try? JSONDecoder().decode(LocalSOCKSShareResponse.self, from: raw),
+                          response.requestID == request.requestID,
+                          response.transactionID == request.transactionID else {
+                        gate.finish(.failure(ProviderDiagnosticsHostError.invalidResponse)); return
+                    }
+                    gate.finish(.success(response))
+                }
+            } catch { gate.finish(.failure(ProviderDiagnosticsHostError.sendFailed)) }
+        }
+    }
+
+    /// 电源与 Underlay 条件不属于某笔事务，只发给当前已连接的 Provider；结果区分未连接
+    /// 与未确认，由发布者重发或续约。Provider 据此决定 Line 局部恢复能否消耗预算。
+    private func sendLineRecoveryConditions(
+        _ conditions: ProviderLineRecoveryConditions,
+        completion: @escaping (LineRecoveryConditionsDeliveryResult) -> Void
+    ) {
+        guard conditions.isValid,
+              let data = try? JSONEncoder().encode(conditions) else {
+            completion(.unacknowledged); return
+        }
+        if let manager, manager.connection.status != .connected {
+            completion(.providerNotConnected); return
+        }
+        let gate = HostCompletionGate<LineRecoveryConditionsDeliveryResult> { result in
+            completion((try? result.get()) ?? .unacknowledged)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
+            gate.finish(.success(.unacknowledged))
+        }
+        withProviderMessageManager(purpose: .diagnostics) { result in
+            guard case let .success(manager?) = result,
+                  manager.connection.status == .connected,
+                  let session = manager.connection as? NETunnelProviderSession else {
+                gate.finish(.success(.providerNotConnected)); return
+            }
+            do {
+                try session.sendProviderMessage(data) { raw in
+                    guard let raw,
+                          raw.count <= ProviderLineRecoveryConditions.maxMessageBytes,
+                          let response = try? JSONDecoder().decode(
+                            ProviderLineRecoveryConditionsResponse.self, from: raw),
+                          response.source == conditions.source,
+                          response.sequence == conditions.sequence,
+                          response.delivered else {
+                        gate.finish(.success(.unacknowledged)); return
+                    }
+                    gate.finish(.success(.acknowledged))
+                }
+            } catch { gate.finish(.success(.unacknowledged)) }
         }
     }
 
@@ -2056,7 +2298,7 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                 ProviderDiagnosticsHostError.timedOut
             ))
         }
-        withExistingManager(purpose: .diagnostics) { result in
+        withProviderMessageManager(purpose: .diagnostics) { result in
             switch result {
             case .failure:
                 gate.finish(.failure(
@@ -2193,26 +2435,31 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
     }
 
     private func publishStatus(for manager: NETransparentProxyManager) {
+        lineRecoveryConditions.noteProviderConnected(
+            manager.connection.status == .connected
+        )
         publishLatestReport()
         switch manager.connection.status {
         case .invalid, .disconnected:
+            if startAttempt?.inactiveSession == .beforeStart {
+                // The Host has not read the Provider's copy of this start and
+                // has no evidence it was rejected (no active session seen, or
+                // no answer from the Provider journal): the read may be the
+                // session before it and decides nothing. The attempt's own
+                // checks bound the wait.
+                publishRuntimeStatus(
+                    automaticReconnectInProgress
+                        ? "reconnecting"
+                        : "connecting",
+                    error: nil
+                )
+                return
+            }
             let disconnectedAt = Date()
             let reportBeforeRecovery = ConnectionReportJournal.read()
-            let failedStartScope: ConnectionStartAttemptScope? = {
-                guard
-                    startAttemptID != nil,
-                    let intentID = startIntentID,
-                    let transactionID =
-                        networkExtensionSessionTransactionID
-                        ?? currentTransactionID
-                else {
-                    return nil
-                }
-                return ConnectionStartAttemptScope(
-                    intentID: intentID,
-                    transactionID: transactionID
-                )
-            }()
+            // Only an attempt the Host saw acted on gets here.
+            let endedAttempt = startAttempt
+            startAttempt = nil
             let lostCommittedSession =
                 startIntentID != nil
                 && requestedProfileJSON != nil
@@ -2220,7 +2467,6 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                 && connectedSessionTransactionID ==
                     reportBeforeRecovery?.transactionID
                 && !automaticReconnectInProgress
-            networkExtensionSessionTransactionID = nil
             connectedSessionTransactionID = nil
             cancelStableConnectionReset()
             stopUnderlayMonitoring()
@@ -2233,6 +2479,17 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                     error: .providerSessionLost,
                     code: "provider-session-lost",
                     taskID: "ingress:transparent-proxy"
+                )
+            }
+            if let report = ConnectionReportJournal.read(),
+               PersistedTransactionReconciliation.decide(
+                   report: report,
+                   ownership: ownership(of: report),
+                   systemSession: .inactive,
+                   hostIntentActive: hostIntentActive
+               ) == .finishWithdrawnTransaction {
+                finishWithdrawnTransaction(
+                    transactionID: report.transactionID
                 )
             }
             if let transactionID = recoveringTransactionID {
@@ -2259,55 +2516,35 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                 handleAutomaticReconnectAfterDisconnect(
                     report: ConnectionReportJournal.read()
                 )
-                return
             }
-            guard startAttemptID != nil,
-                  let failedStartScope else {
-                publishRuntimeStatus("disconnected", error: nil)
-                return
-            }
-            startAttemptID = nil
-            manager.connection.fetchLastDisconnectError { [weak self] error in
-                DispatchQueue.main.async {
-                    guard
-                        let self,
-                        failedStartScope.matches(
-                            currentIntentID: self.startIntentID,
-                            currentTransactionID:
-                                self.currentTransactionID
-                        )
-                    else {
-                        return
-                    }
-                    self.publishLatestReport()
-                    guard failedStartScope.matches(
-                        currentIntentID: self.startIntentID,
-                        currentTransactionID:
-                            self.currentTransactionID
-                    ) else {
-                        return
-                    }
-                    self.publishFailure(
-                        error ?? ManagerError.providerStartFailed
-                    )
+            guard let endedAttempt else {
+                if !automaticReconnectInProgress {
+                    publishRuntimeStatus("disconnected", error: nil)
                 }
+                return
             }
+            settleEndedStartAttempt(endedAttempt, manager: manager)
         case .connecting:
+            startAttempt?.noteSystemActive()
             publishRuntimeStatus(
                 automaticReconnectInProgress ? "reconnecting" : "connecting",
                 error: nil
             )
         case .connected:
-            startAttemptID = nil
+            // A connected session alone does not end the attempt; the
+            // committed report of its transaction does.
+            startAttempt?.noteSystemActive()
             publishRuntimeStatus("connected", error: nil)
             publishLatestReport()
             if lastPublishedRuntimeStatus == "connected" {
                 startUnderlayMonitoringIfNeeded()
             }
         case .reasserting:
+            startAttempt?.noteSystemActive()
             cancelStableConnectionReset()
             publishRuntimeStatus("reconnecting", error: nil)
         case .disconnecting:
+            startAttempt?.noteSystemActive()
             cancelStableConnectionReset()
             publishRuntimeStatus(
                 automaticReconnectInProgress ? "reconnecting" : "disconnecting",
@@ -2321,35 +2558,178 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         }
     }
 
-    private func monitorStartAttempt(
-        _ manager: NETransparentProxyManager,
-        attemptID: UUID,
-        checksRemaining: Int
+    /// The session of an attempt the Host saw acted on is inactive now. The
+    /// Provider's terminal report is written before its session ends, so it
+    /// is read again first; the disconnect error only words the failure and
+    /// is not waited for beyond a short deadline (its callback was seen to
+    /// arrive minutes late). What remains unsettled is settled from what the
+    /// Host saw, see `NetworkExtensionStartAttempt.settlement`.
+    private func settleEndedStartAttempt(
+        _ attempt: NetworkExtensionStartAttempt,
+        manager: NETransparentProxyManager
     ) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            guard self.startAttemptID == attemptID else {
+        let scope = attempt.scope
+        var done = false
+        let settle: (Error?) -> Void = { [weak self] error in
+            guard
+                !done,
+                let self,
+                scope.matches(
+                    currentIntentID: self.startIntentID,
+                    currentTransactionID: self.currentTransactionID
+                )
+            else {
                 return
             }
-            switch manager.connection.status {
+            done = true
+            let probed = self.publishLatestReport()
+            // A terminal report first read here may still need the Host's
+            // confirmation of the system teardown it already observed.
+            if Self.systemSessionState(self.manager) != .active {
+                self.finishSystemDisconnectRollbackIfNeeded()
+            }
+            guard scope.matches(
+                currentIntentID: self.startIntentID,
+                currentTransactionID: self.currentTransactionID
+            ) else {
+                return
+            }
+            let settled = ConnectionReportJournal.read().map {
+                $0.transactionID == scope.transactionID
+                    && [.failed, .cancelled].contains($0.state)
+            } ?? false
+            let settlement = NetworkExtensionStartAttempt.settlement(
+                isRecoveryAttempt: attempt.isRecoveryAttempt,
+                recoveryAwaitsTransaction:
+                    self.automaticReconnectInProgress
+                        && self.automaticRecoveryOutcomeGate
+                            .awaitedTransactionID == scope.transactionID,
+                recoveryConsumedTransaction:
+                    self.consumedRecoveryTransactionID == scope.transactionID,
+                stopRequested: attempt.stopRequested,
+                settled: settled,
+                providerTookTransaction:
+                    attempt.providerTookTransaction
+                        || probed?.transactionID == scope.transactionID
+            )
+            switch settlement {
+            case .alreadyDecided:
+                return
+            case let .recoveryStep(markSessionLost):
+                if markSessionLost {
+                    self.finishProviderSessionLost(scope.transactionID)
+                }
+                self.handleAutomaticReconnectAfterDisconnect(
+                    report: ConnectionReportJournal.read()
+                )
+            case let .fail(markSessionLost, cause):
+                if markSessionLost {
+                    self.finishProviderSessionLost(scope.transactionID)
+                }
+                switch cause {
+                case .startTimedOut:
+                    self.publishFailure(ManagerError.startTimedOut)
+                case .providerSessionLost:
+                    self.publishFailure(
+                        error ?? ManagerError.providerSessionLost
+                    )
+                case .providerStartFailed:
+                    self.publishFailure(
+                        error ?? ManagerError.providerStartFailed
+                    )
+                }
+            }
+        }
+        manager.connection.fetchLastDisconnectError { error in
+            DispatchQueue.main.async {
+                settle(error)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            settle(nil)
+        }
+    }
+
+    private func recoveryOutcomeMessage(
+        _ report: ConnectionReport?
+    ) -> String? {
+        guard let report else { return nil }
+        return report.transactionID == budgetStoppedTransactionID
+            ? ManagerError.startTimedOut.localizedDescription
+            : report.error?.message
+    }
+
+    private func finishProviderSessionLost(_ transactionID: String) {
+        finishInterruptedTransactionRecovery(
+            transactionID: transactionID,
+            error: .providerSessionLost,
+            code: ConnectionFailureCode.providerSessionLost
+        )
+    }
+
+    /// Re-evaluates the attempt every check until it is proven or settled, so
+    /// a state change that was missed or read before the session acted on the
+    /// start never leaves it open without a bound.
+    private func monitorStartAttempt(
+        _ manager: NETransparentProxyManager,
+        attemptID: UUID
+    ) {
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + NetworkExtensionStartAttempt.checkInterval
+        ) {
+            guard self.startAttempt?.id == attemptID else {
+                return
+            }
+            let status = manager.connection.status
+            switch status {
             case .connected, .invalid, .disconnected:
                 self.publishStatus(for: manager)
             case .connecting, .reasserting, .disconnecting:
-                guard checksRemaining > 1 else {
-                    self.startAttemptID = nil
-                    manager.connection.stopVPNTunnel()
-                    self.publishFailure(ManagerError.startTimedOut)
-                    return
-                }
-                self.monitorStartAttempt(
-                    manager,
-                    attemptID: attemptID,
-                    checksRemaining: checksRemaining - 1
-                )
+                self.startAttempt?.noteSystemActive()
             @unknown default:
-                self.startAttemptID = nil
+                self.startAttempt = nil
                 self.publishFailure(ManagerError.unknownStatus)
+                return
+            }
+            guard self.startAttempt?.id == attemptID else {
+                return
+            }
+            let sessionActive = status != .invalid && status != .disconnected
+            switch self.startAttempt?.recordCheck(
+                sessionActive: sessionActive
+            ) {
+            case .keepWaiting?:
+                self.monitorStartAttempt(manager, attemptID: attemptID)
+            case .stopSession?:
+                appLog(
+                    "Transparent Proxy start attempt unproven after "
+                        + Self.elapsedSeconds(since: self.startAttempt?.startedAt)
+                        + "s; stopping its session transaction="
+                        + (self.currentTransactionID ?? "")
+                )
+                self.budgetStoppedTransactionID =
+                    self.startAttempt?.transactionID
+                manager.connection.stopVPNTunnel()
+                self.monitorStartAttempt(manager, attemptID: attemptID)
+            case .timedOut?:
+                appLog(
+                    "Transparent Proxy start attempt timed out after "
+                        + Self.elapsedSeconds(since: self.startAttempt?.startedAt)
+                        + "s session-active=\(sessionActive) transaction="
+                        + (self.currentTransactionID ?? "")
+                )
+                self.startAttempt = nil
+                // Also withdraws a start the system has not acted on yet.
+                manager.connection.stopVPNTunnel()
+                self.publishFailure(ManagerError.startTimedOut)
+            case nil:
+                return
             }
         }
+    }
+
+    private static func elapsedSeconds(since start: Date?) -> String {
+        String(Int((-(start?.timeIntervalSinceNow ?? 0)).rounded()))
     }
 
     private func publishFailure(_ error: Error) {
@@ -2357,7 +2737,9 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         let wasAutomaticReconnect =
             automaticReconnectInProgress
                 && automaticReconnectTrigger != nil
-        networkExtensionSessionTransactionID = nil
+        // The transaction is decided; no start attempt for it stays open,
+        // and a start the system has not acted on yet is withdrawn.
+        withdrawPendingStart()
         connectedSessionTransactionID = nil
         cancelStableConnectionReset()
         stopUnderlayMonitoring()
@@ -2387,6 +2769,12 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                     finalState: .failed
                 )
             }
+        }
+        if AutomaticRecoveryOutcomeGate.failureContinuation(
+            wasRecovering: wasAutomaticReconnect,
+            stillRecovering: automaticReconnectInProgress
+        ) == .alreadyDecided {
+            return
         }
         let report = ConnectionReportJournal.read()
         let shouldContinueAutomaticReconnect =
@@ -2430,7 +2818,18 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         pendingInitialRetryTrigger = nil
         automaticReconnectInProgress = true
         automaticReconnectTrigger = .automaticConnection
-        automaticReconnectTransactionID = report.transactionID
+        automaticReconnectAttemptKind = nil
+        // The failed launch transaction opens the episode and is awaited as
+        // its first outcome, but it is no attempt: it can never prove recovery.
+        automaticReconnectTransactionID = nil
+        automaticRecoveryOutcomeGate.await(report.transactionID)
+        automaticRecoveryLedger.beginEpisode(
+            in: recoveryEpoch(
+                scenarioID: report.scenario.id,
+                underlay: latestCapturedUnderlay ?? activeUnderlay
+            ),
+            at: Date()
+        )
         let reasonCode = report.error?.code ?? "launch-auto-connect-failed"
         let reasonMessage = report.error?.message
             ?? "Launch auto-connect failed"
@@ -2445,8 +2844,9 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
             ? nil
             : incidentID
         appLog(
-            "Transparent Proxy launch auto-connect failed; "
-                + "entering bounded retry code=\(reasonCode)"
+            "Transparent Proxy launch auto-connect failed "
+                + "transaction=\(report.transactionID) code="
+                + ReconnectIncidentFailureCode.recordable(reasonCode)
         )
         return true
     }
@@ -2458,7 +2858,19 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
     ) {
         automaticReconnectInProgress = true
         automaticReconnectTrigger = .unexpectedDisconnect
+        automaticReconnectAttemptKind = nil
         automaticReconnectTransactionID = nil
+        // The lost committed transaction's settled report opens the episode.
+        automaticRecoveryOutcomeGate.await(
+            report?.transactionID ?? currentTransactionID
+        )
+        automaticRecoveryLedger.beginEpisode(
+            in: recoveryEpoch(
+                scenarioID: report?.scenario.id ?? "",
+                underlay: activeUnderlay
+            ),
+            at: disconnectedAt
+        )
         let reasonCode = report?.error?.code
             ?? ConnectionFailureCode.providerSessionLost
         let reasonMessage = report?.error?.message
@@ -2542,13 +2954,16 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         let transactionID = UUID().uuidString
         let report = ConnectionReport(
             transactionID: transactionID,
-            plan: plan
+            plan: plan,
+            ingress: connectionIngress()
         )
         let seedData = try ConnectionReportCodec.encode(report)
         guard let seedJSON = String(data: seedData, encoding: .utf8) else {
             throw ManagerError.invalidConnectionPlan
         }
+        hostOwnedTransactionIDs.insert(transactionID)
         try ConnectionReportJournal.write(report)
+        budgetStoppedTransactionID = nil
         currentTransactionID = transactionID
         currentTransactionSeedJSON = seedJSON
         beginReportPolling(transactionID: transactionID)
@@ -2599,19 +3014,29 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         }
     }
 
-    private func publishLatestReport() {
+    /// Returns the daemon's read of the Provider journal, nil when the probe
+    /// got no report.
+    @discardableResult
+    private func publishLatestReport() -> ConnectionReport? {
         let localReport = ConnectionReportJournal.read()
         var candidate: ConnectionReport?
         var shouldMirrorProviderReport = false
 
-        if let providerReport =
-            PrivilegeManager.probeProviderConnectionReport(),
+        let probedProviderReport =
+            PrivilegeManager.probeProviderConnectionReport()
+        startAttempt?.noteProviderReport(probedProviderReport)
+        if let providerReport = probedProviderReport,
            currentTransactionID == nil ||
             providerReport.transactionID == currentTransactionID {
             if let localReport,
                localReport
                 .isSystemDisconnectConfirmationSuccessor(
                     of: providerReport
+                ) || (
+                    Self.systemSessionState(manager) != .active
+                        && localReport.isHostSettlementSuccessor(
+                            of: providerReport
+                        )
                 ) {
                 candidate = localReport
             } else {
@@ -2631,7 +3056,7 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                 currentTransactionID: currentTransactionID
             )
         else {
-            return
+            return probedProviderReport
         }
 
         currentTransactionID = report.transactionID
@@ -2639,6 +3064,73 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
             try? ConnectionReportJournal.write(report)
         }
         publishReport(report)
+        return probedProviderReport
+    }
+
+    private func startCommittedReportRefresh() {
+        guard committedReportRefreshTimer == nil else { return }
+        let timer = Timer(
+            timeInterval: CommittedReportRefreshPolicy.interval,
+            repeats: true
+        ) { [weak self] timer in
+            guard let self else {
+                timer.invalidate()
+                return
+            }
+            self.refreshCommittedReport()
+        }
+        timer.tolerance = 1
+        RunLoop.main.add(timer, forMode: .common)
+        committedReportRefreshTimer = timer
+    }
+
+    private func refreshCommittedReport() {
+        guard
+            let transactionID = connectedSessionTransactionID,
+            transactionID == currentTransactionID,
+            manager?.connection.status == .connected
+        else {
+            // The next committed, connected report starts it again.
+            committedReportRefreshTimer?.invalidate()
+            committedReportRefreshTimer = nil
+            return
+        }
+        guard !committedReportProbeInFlight else { return }
+        committedReportProbeInFlight = true
+        // The probe is a blocking round trip to the daemon; keep it off the
+        // main thread, which only decides what to do with the answer.
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let probed = PrivilegeManager.probeProviderConnectionReport()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.committedReportProbeInFlight = false
+                guard let probed else { return }
+                self.adoptRefreshedCommittedReport(probed)
+            }
+        }
+    }
+
+    /// Updates what the Host shows and nothing else: no runtime status is
+    /// republished and no recovery bookkeeping runs, because the session this
+    /// report belongs to is already the proven, connected one.
+    private func adoptRefreshedCommittedReport(_ probed: ConnectionReport) {
+        guard CommittedReportRefreshPolicy.shouldAdopt(
+            probed: probed,
+            presented: ConnectionReportJournal.read(),
+            currentTransactionID: currentTransactionID,
+            connectedSessionTransactionID: connectedSessionTransactionID,
+            systemSessionConnected:
+                manager?.connection.status == .connected,
+            hostIsChangingConnection:
+                startAttempt != nil
+                    || automaticReconnectInProgress
+                    || activeScenarioSwitch != nil
+                    || recoveringTransactionID != nil
+        ) else {
+            return
+        }
+        try? ConnectionReportJournal.write(probed)
+        reportHandler?(probed)
     }
 
     private func finishSystemDisconnectRollbackIfNeeded() {
@@ -2686,6 +3178,10 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         let isNewSession =
             connectedSessionTransactionID != report.transactionID
         connectedSessionTransactionID = report.transactionID
+        startCommittedReportRefresh()
+        if startAttempt?.transactionID == report.transactionID {
+            startAttempt = nil
+        }
         if automaticReconnectInProgress {
             if let incidentID = activeReconnectIncidentID {
                 ReconnectIncidentJournal.finish(
@@ -2699,10 +3195,14 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         }
         automaticReconnectInProgress = false
         automaticReconnectTrigger = nil
+        automaticReconnectAttemptKind = nil
         pendingInitialRetryTrigger = nil
         automaticReconnectTransactionID = nil
         automaticReconnectUnderlayWaitEvidence = nil
         cancelAutomaticReconnectRetry(resetAttempts: false)
+        // A wake or slow-tail attempt that connected ends the parked epoch;
+        // its budget still needs five stable minutes to reset.
+        clearParkedRecovery()
         if isNewSession || stableConnectionResetWorkItem == nil {
             scheduleStableConnectionReset(
                 transactionID: report.transactionID
@@ -2715,7 +3215,7 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         transactionID: String
     ) {
         cancelStableConnectionReset(clearIncident: false)
-        guard automaticReconnectAttemptBudget.attemptsUsed > 0 else {
+        guard automaticRecoveryLedger.attemptsUsed > 0 else {
             stableResetIncidentID = nil
             return
         }
@@ -2736,7 +3236,7 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
             else {
                 return
             }
-            self.automaticReconnectAttemptBudget.reset()
+            self.automaticRecoveryLedger.stableReset()
             if let incidentID {
                 ReconnectIncidentJournal.append(
                     incidentID: incidentID,
@@ -2791,47 +3291,84 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         return runtimeStatus
     }
 
-    private func reconcileInterruptedTransactionIfNeeded(
-        _ manager: NETransparentProxyManager
+    private var hostIntentActive: Bool {
+        startIntentID != nil
+            || automaticReconnectInProgress
+            || activeScenarioSwitch != nil
+    }
+
+    private func ownership(
+        of report: ConnectionReport
+    ) -> TransactionOwnership {
+        hostOwnedTransactionIDs.contains(report.transactionID)
+            ? .thisHost
+            : .inherited
+    }
+
+    private static func systemSessionState(
+        _ manager: NETransparentProxyManager?
+    ) -> SystemProxySessionState {
+        guard let manager else { return .absent }
+        switch manager.connection.status {
+        case .invalid, .disconnected:
+            return .inactive
+        default:
+            return .active
+        }
+    }
+
+    /// Status synchronization may arrive late (for example a wake sync whose
+    /// preferences load stalls). It reads the journal at callback time and may
+    /// only act on facts: a takeover macOS no longer has, a session this Host
+    /// stopped, or a transaction an earlier Host process left unfinished.
+    /// Anything this Host is still starting, reconnecting or switching belongs
+    /// to the live state machine.
+    @discardableResult
+    private func reconcilePersistedTransactionIfNeeded(
+        _ manager: NETransparentProxyManager?
     ) -> Bool {
         guard let report = ConnectionReportJournal.read() else {
             return false
         }
-        if report.state == .committed {
-            switch manager.connection.status {
-            case .invalid, .disconnected:
-                currentTransactionID = report.transactionID
-                finishInterruptedTransactionRecovery(
-                    transactionID: report.transactionID,
-                    error: .providerSessionLost,
-                    code: "provider-session-lost",
-                    taskID: "ingress:transparent-proxy"
-                )
-            default:
-                break
-            }
+        let disposition = PersistedTransactionReconciliation.decide(
+            report: report,
+            ownership: ownership(of: report),
+            systemSession: Self.systemSessionState(manager),
+            hostIntentActive: hostIntentActive
+        )
+        switch disposition {
+        case .none:
             return false
-        }
-        guard ![
-            .failed,
-            .cancelled,
-        ].contains(report.state) else {
+        case .adoptCommittedSession:
+            hostOwnedTransactionIDs.insert(report.transactionID)
             return false
-        }
-        currentTransactionID = report.transactionID
-        beginReportPolling(transactionID: report.transactionID)
-        recoveringTransactionID = report.transactionID
-        updateReport(transactionID: report.transactionID) {
-            $0.setState(.rollingBack)
-        }
-        switch manager.connection.status {
-        case .invalid, .disconnected:
-            recoveringTransactionID = nil
+        case .markProviderSessionLost:
+            currentTransactionID = report.transactionID
             finishInterruptedTransactionRecovery(
+                transactionID: report.transactionID,
+                error: .providerSessionLost,
+                code: "provider-session-lost",
+                taskID: "ingress:transparent-proxy"
+            )
+            return false
+        case .finishWithdrawnTransaction:
+            finishWithdrawnTransaction(
                 transactionID: report.transactionID
             )
             return false
-        case .connected, .connecting, .reasserting, .disconnecting:
+        case let .recoverInterrupted(stopSystemSession):
+            currentTransactionID = report.transactionID
+            guard stopSystemSession, let manager else {
+                finishInterruptedTransactionRecovery(
+                    transactionID: report.transactionID
+                )
+                return false
+            }
+            beginReportPolling(transactionID: report.transactionID)
+            recoveringTransactionID = report.transactionID
+            updateReport(transactionID: report.transactionID) {
+                $0.setState(.rollingBack)
+            }
             publishRuntimeStatus(
                 "disconnecting",
                 error: ManagerError.interruptedTransactionRecovered
@@ -2839,8 +3376,22 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
             )
             manager.connection.stopVPNTunnel()
             return true
-        @unknown default:
-            return false
+        }
+    }
+
+    /// Completes a transaction this Host stopped before its Provider finished
+    /// the report. macOS has confirmed that no session remains, so no other
+    /// writer can complete it.
+    private func finishWithdrawnTransaction(transactionID: String) {
+        updateReport(transactionID: transactionID) { report in
+            if ![.rollingBack, .rolledBack].contains(report.state) {
+                report.setState(.rollingBack)
+            }
+            report.rollbackSessionTasks(
+                systemTakeoverRemoved: true,
+                cleanupComplete: true,
+                finalState: report.error == nil ? .cancelled : .failed
+            )
         }
     }
 
@@ -2878,21 +3429,7 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
             return
         }
         currentTransactionID = report.transactionID
-        switch report.state {
-        case .committed:
-            finishInterruptedTransactionRecovery(
-                transactionID: report.transactionID,
-                error: .providerSessionLost,
-                code: "provider-session-lost",
-                taskID: "ingress:transparent-proxy"
-            )
-        case .failed, .cancelled:
-            break
-        default:
-            finishInterruptedTransactionRecovery(
-                transactionID: report.transactionID
-            )
-        }
+        reconcilePersistedTransactionIfNeeded(nil)
     }
 
     private func startUnderlayMonitoringIfNeeded() {
@@ -2904,18 +3441,30 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         else {
             return
         }
-        startUnderlayMonitoring(baseline: baseline)
+        startUnderlayMonitoring(
+            baseline: baseline,
+            committedBaseline: baseline
+        )
     }
 
+    /// `baseline` is the newest snapshot already handed to the epoch
+    /// pipeline, so the same sample is not reported twice. `committedBaseline`
+    /// is what the committed generation actually runs on; only it may prove
+    /// after a wake that the running state is still current. The two differ
+    /// while a candidate prepares and after an epoch failed to commit.
     private func startUnderlayMonitoring(
-        baseline: HostUnderlaySnapshot
+        baseline: HostUnderlaySnapshot,
+        committedBaseline: HostUnderlaySnapshot
     ) {
         guard underlayMonitor == nil,
               requestedProfileJSON != nil,
               startIntentID != nil else {
             return
         }
-        let monitor = HostUnderlayMonitor(baseline: baseline) {
+        let monitor = HostUnderlayMonitor(
+            baseline: baseline,
+            committedBaseline: committedBaseline
+        ) {
             [weak self] snapshot, connectivityRestored in
             self?.handleUnderlayChange(
                 snapshot,
@@ -2958,50 +3507,758 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         )
         // HostUnderlayMonitor has already stopped itself at this point. Start
         // a fresh observer from the newest sample so another physical change
-        // can supersede a candidate that is still preparing.
+        // can supersede a candidate that is still preparing. The committed
+        // generation keeps its own Underlay until a Switch commits; if this
+        // epoch fails, a full wake must not mistake the uncommitted sample
+        // for proof that the committed generation is current.
         underlayMonitor = nil
-        startUnderlayMonitoring(baseline: underlay)
+        startUnderlayMonitoring(
+            baseline: underlay,
+            committedBaseline: activeUnderlay ?? underlay
+        )
         underlayChangeHandler?(
             underlay.epochFingerprint,
             connectivityRestored
         )
     }
 
-    private func handleAutomaticReconnectAfterDisconnect(
-        report: ConnectionReport?
+    // MARK: - Parked automatic recovery
+
+    private func recoveryEpoch(
+        scenarioID: String,
+        underlay: HostUnderlaySnapshot?
+    ) -> AutomaticRecoveryEpoch {
+        AutomaticRecoveryEpoch(
+            scenarioID: scenarioID,
+            underlayFingerprint: underlay?.epochFingerprint ?? "",
+            connectivityGeneration:
+                automaticRecoveryLedger.connectivityGeneration
+        )
+    }
+
+    private var hostHoldsConnectionIntent: Bool {
+        requestedProfileJSON != nil && startIntentID != nil
+    }
+
+    /// The budget of this epoch ended with a network-related failure, or a
+    /// wake / slow-tail attempt inside the parked epoch failed again. The
+    /// runtime stays disconnected with takeover removed; the connection
+    /// intent and the open incident are kept.
+    private func enterParkedRecovery(
+        report: ConnectionReport,
+        failedAttempt: AutomaticRecoveryAttemptKind?,
+        originalTrigger: AutomaticReconnectTrigger?,
+        message: String?
+    ) -> Bool {
+        let now = Date()
+        let fallbackUnderlay = latestCapturedUnderlay ?? activeUnderlay
+        let singleAttempt = failedAttempt?.isSingleParkedAttempt == true
+        let epoch = singleAttempt
+            ? automaticRecoveryLedger.parking?.epoch
+                ?? recoveryEpoch(
+                    scenarioID: report.scenario.id,
+                    underlay: fallbackUnderlay
+                )
+            : recoveryEpoch(
+                scenarioID: report.scenario.id,
+                underlay: fallbackUnderlay
+            )
+        guard automaticRecoveryLedger.park(
+            epoch: epoch,
+            failure: report.error,
+            at: now
+        ) else {
+            return false
+        }
+        if !singleAttempt {
+            parkedRecoveryTrigger = originalTrigger ?? .automaticConnection
+            parkedUnderlay = fallbackUnderlay
+        }
+        if let incidentID = activeReconnectIncidentID {
+            switch failedAttempt {
+            case .wake?, .tail?:
+                let attempt: Int
+                if case let .tail(number)? = failedAttempt {
+                    attempt = number
+                } else {
+                    attempt = 0
+                }
+                ReconnectIncidentJournal.recordAttemptFailed(
+                    incidentID: incidentID,
+                    attempt: attempt,
+                    transactionID: report.transactionID,
+                    failureCode: report.error?.code
+                )
+            case .budget?, nil:
+                ReconnectIncidentJournal.recordParked(
+                    incidentID: incidentID,
+                    attemptsUsed: automaticRecoveryLedger.attemptsUsed,
+                    transactionID: report.transactionID,
+                    failureCode: report.error?.code
+                )
+            }
+        }
+        appLog(
+            "Transparent Proxy automatic reconnect parked "
+                + "after=\(failedAttempt?.name ?? "budget") "
+                + "attempts=\(automaticRecoveryLedger.attemptsUsed) "
+                + "tail=\(automaticRecoveryLedger.parking?.tailAttemptsUsed ?? 0) "
+                + "transaction=\(report.transactionID) code="
+                + ReconnectIncidentFailureCode.recordable(report.error?.code)
+        )
+        publishRuntimeStatus("disconnected", error: message)
+        captureParkedUnderlay(fallback: fallbackUnderlay)
+        return true
+    }
+
+    /// Re-sample after XDial's own attempt has rolled back, so the observer
+    /// and the parked epoch start from facts the attempt can no longer touch.
+    private func captureParkedUnderlay(
+        fallback: HostUnderlaySnapshot?
     ) {
-        guard automaticReconnectInProgress else { return }
-        guard
-            let report,
-            report.transactionID == currentTransactionID
-        else {
-            publishRuntimeStatus("reconnecting", error: nil)
+        let token = UUID()
+        parkedUnderlayCaptureToken = token
+        HostUnderlayCapture.start { [weak self] result in
+            guard let self,
+                  self.parkedUnderlayCaptureToken == token,
+                  self.isAutomaticRecoveryParked else {
+                return
+            }
+            self.parkedUnderlayCaptureToken = nil
+            var baseline = fallback
+            if case let .success(snapshot) = result {
+                self.latestCapturedUnderlay = snapshot
+                self.automaticRecoveryLedger.absorbParkedUnderlay(
+                    fingerprint: snapshot.epochFingerprint
+                )
+                baseline = snapshot
+            }
+            if let baseline {
+                self.parkedUnderlay = baseline
+                self.startParkedUnderlayMonitoring(baseline: baseline)
+            }
+            self.scheduleParkedTail()
+            self.scheduleDeferredGrantIfNeeded()
+        }
+    }
+
+    private func startParkedUnderlayMonitoring(
+        baseline: HostUnderlaySnapshot
+    ) {
+        stopParkedUnderlayMonitoring()
+        guard isAutomaticRecoveryParked, hostHoldsConnectionIntent else {
             return
         }
-        guard [.failed, .cancelled].contains(report.state) else {
-            publishRuntimeStatus("reconnecting", error: nil)
+        let monitor = HostUnderlayMonitor(
+            baseline: baseline,
+            committedBaseline: parkedUnderlay ?? baseline
+        ) { [weak self] snapshot, connectivityRestored in
+            self?.handleParkedUnderlayChange(
+                snapshot,
+                connectivityRestored: connectivityRestored
+            )
+        }
+        parkedUnderlayMonitor = monitor
+        if powerLifecycleGate.defersNetworkWork {
+            monitor.noteSystemSleep()
+        }
+        monitor.start()
+    }
+
+    private func stopParkedUnderlayMonitoring() {
+        parkedUnderlayMonitor?.cancel()
+        parkedUnderlayMonitor = nil
+    }
+
+    /// The parked observer only reports host facts. AppState settles them in
+    /// the same quiet window as SSID and hands the epoch back through
+    /// `resumeParkedRecovery`, where the ledger decides.
+    private func handleParkedUnderlayChange(
+        _ underlay: HostUnderlaySnapshot,
+        connectivityRestored: Bool
+    ) {
+        guard isAutomaticRecoveryParked, hostHoldsConnectionIntent else {
             return
         }
-        guard report.rollbackComplete,
-              report.systemTakeoverRemoved else {
-            publishRuntimeStatus("reconnecting", error: nil)
-            return
+        latestCapturedUnderlay = underlay
+        var changeKinds = parkedUnderlay?
+            .differenceKinds(comparedTo: underlay)
+            ?? []
+        if connectivityRestored {
+            changeKinds.append("connectivity-restored")
         }
-        guard let trigger = automaticReconnectTrigger else {
-            finishAutomaticReconnect(
-                report: report,
-                message: report.error?.message
+        appLog(
+            "Transparent Proxy underlay changed while automatic reconnect "
+                + "is parked "
+                + "\(parkedUnderlay?.defaultInterface.name ?? "unknown")"
+                + " -> \(underlay.defaultInterface.name) "
+                + "kinds=\(changeKinds.joined(separator: ",")); "
+                + "scheduling network epoch"
+        )
+        parkedUnderlayMonitor = nil
+        startParkedUnderlayMonitoring(baseline: underlay)
+        underlayChangeHandler?(
+            underlay.epochFingerprint,
+            connectivityRestored
+        )
+    }
+
+    /// A settled host network epoch while parked. Returns false when there
+    /// is no parked recovery to hand it to.
+    @discardableResult
+    func resumeParkedRecovery(
+        scenarioID: String,
+        underlayFingerprint: String,
+        connectivityRestored: Bool
+    ) -> Bool {
+        guard isAutomaticRecoveryParked else { return false }
+        let decision = automaticRecoveryLedger.resume(
+            .networkEpoch(connectivityRestored: connectivityRestored),
+            observed: AutomaticRecoveryObservation(
+                scenarioID: scenarioID,
+                underlayFingerprint: underlayFingerprint
+            ),
+            systemAsleep: powerLifecycleGate.defersNetworkWork,
+            at: Date()
+        )
+        applyParkedRecoveryDecision(decision, source: "network-epoch")
+        return true
+    }
+
+    /// A wake keeps exactly one attempt for an unchanged parked epoch; the
+    /// attempt's preparation upgrades it to a full budget when the settled
+    /// network turns out to have changed.
+    @discardableResult
+    func resumeParkedRecoveryAfterWake() -> Bool {
+        startParkedSingleAttempt(.wake)
+    }
+
+    /// Ends parking without an attempt, e.g. when the target Scenario was
+    /// removed from the Profile.
+    func endParkedRecovery(code: String) {
+        guard automaticRecoveryLedger.isParked else { return }
+        let wasAttempting = automaticReconnectInProgress
+        if wasAttempting {
+            automaticReconnectInProgress = false
+            automaticReconnectTrigger = nil
+            automaticReconnectAttemptKind = nil
+            automaticReconnectTransactionID = nil
+            automaticReconnectUnderlayWaitEvidence = nil
+            cancelAutomaticReconnectRetry(resetAttempts: false)
+        }
+        clearParkedRecovery()
+        if let incidentID = activeReconnectIncidentID {
+            ReconnectIncidentJournal.finish(
+                incidentID: incidentID,
+                outcome: "cancelled",
+                code: code
+            )
+        }
+        activeReconnectIncidentID = nil
+        appLog("Transparent Proxy parked automatic reconnect ended code=\(code)")
+        if wasAttempting || lastPublishedRuntimeStatus != "disconnected" {
+            publishRuntimeStatus("disconnected", error: nil)
+        }
+    }
+
+    private func applyParkedRecoveryDecision(
+        _ decision: AutomaticRecoveryDecision,
+        source: String
+    ) {
+        switch decision {
+        case let .grant(reason):
+            beginGrantedRecovery(reason)
+        case let .deferred(reason, notBefore):
+            if let incidentID = activeReconnectIncidentID {
+                ReconnectIncidentJournal.recordGrantDeferred(
+                    incidentID: incidentID,
+                    reason: reason,
+                    until: notBefore
+                )
+            }
+            appLog(
+                "Transparent Proxy parked reconnect grant deferred "
+                    + "source=\(source) reason=\(reason.rawValue) "
+                    + "until=\(ISO8601DateFormatter().string(from: notBefore))"
+            )
+            scheduleDeferredGrantIfNeeded()
+        case let .singleAttempt(kind):
+            appLog(
+                "Transparent Proxy parked reconnect ignored single "
+                    + "\(kind.name) attempt from source=\(source)"
+            )
+        case let .rejected(rejection):
+            appLog(
+                "Transparent Proxy parked reconnect not resumed "
+                    + "source=\(source) reason=\(rejection.rawValue)"
+            )
+        }
+    }
+
+    /// Leaves parking with a fresh budget. The attempts reuse the ordinary
+    /// retry path, including its Underlay wait and settled preparation.
+    private func beginGrantedRecovery(
+        _ reason: AutomaticRecoveryGrantReason
+    ) {
+        stopParkedUnderlayMonitoring()
+        cancelParkedTimers()
+        parkedUnderlayCaptureToken = nil
+        guard let failedTransactionID = currentTransactionID,
+              hostHoldsConnectionIntent,
+              manager != nil else {
+            appLog(
+                "Transparent Proxy granted reconnect budget has no "
+                    + "recoverable transaction reason=\(reason.rawValue)"
             )
             return
         }
-        if let delay = automaticReconnectRetryPolicy.delay(
+        automaticReconnectInProgress = true
+        automaticReconnectTrigger = reason == .userRetry
+            ? parkedRecoveryTrigger ?? .automaticConnection
+            : .underlayChange
+        automaticReconnectAttemptKind = nil
+        parkedUnderlay = nil
+        if let incidentID = activeReconnectIncidentID {
+            ReconnectIncidentJournal.recordBudgetGranted(
+                incidentID: incidentID,
+                reason: reason
+            )
+        }
+        appLog(
+            "Transparent Proxy automatic reconnect budget granted "
+                + "reason=\(reason.rawValue) "
+                + "automatic-grants-last-hour="
+                + "\(automaticRecoveryLedger.rateLimitedGrantCount(at: Date()))"
+        )
+        publishRuntimeStatus("reconnecting", error: nil)
+        scheduleAutomaticReconnectRetry(
+            failedTransactionID: failedTransactionID,
+            failureCode: ConnectionReportJournal.read()?.error?.code,
+            delay: reason == .userRetry
+                ? 0
+                : automaticReconnectRetryPolicy.delayForNextAttempt(
+                    attemptsUsed: 0
+                ) ?? automaticReconnectRetryPolicy.underlayWaitRetryDelay
+        )
+    }
+
+    /// Starts a wake or slow-tail attempt inside the parked epoch. Its kind
+    /// is provisional until preparation compares the settled facts with the
+    /// parked epoch.
+    @discardableResult
+    private func startParkedSingleAttempt(
+        _ trigger: AutomaticRecoveryResumeTrigger
+    ) -> Bool {
+        guard isAutomaticRecoveryParked,
+              !powerLifecycleGate.defersNetworkWork,
+              automaticReconnectRetryToken == nil,
+              automaticReconnectPreparationGate.token == nil,
+              let failedTransactionID = currentTransactionID,
+              hostHoldsConnectionIntent,
+              manager != nil else {
+            return false
+        }
+        let kind: AutomaticRecoveryAttemptKind
+        switch trigger {
+        case .wake:
+            kind = .wake
+        case .slowTail:
+            guard automaticRecoveryLedger.nextTailDelay != nil else {
+                return false
+            }
+            kind = .tail(
+                (automaticRecoveryLedger.parking?.tailAttemptsUsed ?? 0) + 1
+            )
+        case .networkEpoch:
+            return false
+        }
+        stopParkedUnderlayMonitoring()
+        parkedTailWorkItem?.cancel()
+        parkedTailWorkItem = nil
+        parkedTailAt = nil
+        parkedUnderlayCaptureToken = nil
+        automaticReconnectInProgress = true
+        automaticReconnectTrigger =
+            parkedRecoveryTrigger ?? .automaticConnection
+        automaticReconnectAttemptKind = nil
+        appLog(
+            "Transparent Proxy parked automatic reconnect "
+                + "\(kind.name) attempt preparing"
+        )
+        publishRuntimeStatus("reconnecting", error: nil)
+        scheduleAutomaticReconnectRetry(
+            failedTransactionID: failedTransactionID,
+            delay: 0,
+            recordSchedule: false,
+            kind: kind
+        )
+        return true
+    }
+
+    /// Resolves the attempt kind once its preparation settled. A changed
+    /// epoch upgrades a wake / tail attempt to budget attempt 1; a rejected
+    /// one returns to parking without starting a transaction.
+    private func resolvePreparedAttemptKind(
+        _ kind: AutomaticRecoveryAttemptKind,
+        prepared: AutomaticReconnectPreparation
+    ) -> AutomaticRecoveryAttemptKind? {
+        guard kind.isSingleParkedAttempt else { return kind }
+        let deferredBefore = automaticRecoveryLedger.parking?.deferredGrant
+        let decision = automaticRecoveryLedger.resume(
+            kind == .wake ? .wake : .slowTail,
+            observed: AutomaticRecoveryObservation(
+                scenarioID: prepared.scenarioID,
+                underlayFingerprint: prepared.underlayFingerprint
+            ),
+            systemAsleep: powerLifecycleGate.defersNetworkWork,
+            at: Date()
+        )
+        switch decision {
+        case let .grant(reason):
+            cancelParkedTimers()
+            automaticReconnectTrigger = .underlayChange
+            parkedUnderlay = nil
+            if let incidentID = activeReconnectIncidentID {
+                ReconnectIncidentJournal.recordBudgetGranted(
+                    incidentID: incidentID,
+                    reason: reason
+                )
+            }
+            appLog(
+                "Transparent Proxy parked \(kind.name) attempt found a new "
+                    + "epoch; budget granted reason=\(reason.rawValue)"
+            )
+            return automaticRecoveryLedger.nextAttempt.map {
+                AutomaticRecoveryAttemptKind.budget($0)
+            }
+        case let .singleAttempt(resolved):
+            if let deferred = automaticRecoveryLedger.parking?.deferredGrant,
+               deferred != deferredBefore {
+                if let incidentID = activeReconnectIncidentID {
+                    ReconnectIncidentJournal.recordGrantDeferred(
+                        incidentID: incidentID,
+                        reason: deferred.reason,
+                        until: deferred.notBefore
+                    )
+                }
+            }
+            return resolved
+        case .deferred:
+            return kind
+        case let .rejected(rejection):
+            appLog(
+                "Transparent Proxy parked \(kind.name) attempt not started "
+                    + "reason=\(rejection.rawValue)"
+            )
+            returnToParkingWithoutAttempt()
+            return nil
+        }
+    }
+
+    /// A scheduled attempt cannot start because the host's current
+    /// transaction is no longer the one it was scheduled after. A wake /
+    /// tail attempt simply returns to parking; a budget step is decided by
+    /// the transaction that is current now, so recovery cannot hang waiting
+    /// for an attempt that never gets its own transaction.
+    private func abandonScheduledAttempt(
+        _ kind: AutomaticRecoveryAttemptKind
+    ) {
+        guard automaticReconnectInProgress else { return }
+        appLog(
+            "Transparent Proxy automatic reconnect \(kind.name) attempt "
+                + "abandoned before its transaction; current="
+                + (currentTransactionID ?? "none")
+        )
+        if kind.isSingleParkedAttempt, automaticRecoveryLedger.isParked {
+            returnToParkingWithoutAttempt()
+            return
+        }
+        automaticRecoveryOutcomeGate.await(currentTransactionID)
+        handleAutomaticReconnectAfterDisconnect(
+            report: ConnectionReportJournal.read()
+        )
+    }
+
+    /// The attempt failed on the host before its transaction existed (its
+    /// plan or journal could not be created). No report describes it, so
+    /// the previous attempt's failed report must not decide; a plan that
+    /// cannot be built is a configuration-class stop.
+    private func failAutomaticRecoveryBeforeTransaction(
+        _ error: Error,
+        attempt: AutomaticRecoveryAttemptKind
+    ) {
+        appLog(
+            "Transparent Proxy automatic reconnect \(attempt.name) attempt "
+                + "could not create its transaction: "
+                + error.localizedDescription
+        )
+        automaticReconnectInProgress = false
+        automaticReconnectTrigger = nil
+        automaticReconnectAttemptKind = nil
+        automaticReconnectTransactionID = nil
+        automaticReconnectUnderlayWaitEvidence = nil
+        cancelAutomaticReconnectRetry(resetAttempts: false)
+        clearParkedRecovery()
+        if let incidentID = activeReconnectIncidentID {
+            ReconnectIncidentJournal.finish(
+                incidentID: incidentID,
+                outcome: "failed",
+                code: "host-start-failed",
+                message: error.localizedDescription
+            )
+        }
+        activeReconnectIncidentID = nil
+        publishRuntimeStatus(
+            "disconnected",
+            error: error.localizedDescription
+        )
+    }
+
+    private func returnToParkingWithoutAttempt() {
+        automaticReconnectInProgress = false
+        automaticReconnectTrigger = nil
+        automaticReconnectAttemptKind = nil
+        automaticReconnectTransactionID = nil
+        automaticReconnectUnderlayWaitEvidence = nil
+        cancelAutomaticReconnectRetry(resetAttempts: false)
+        guard automaticRecoveryLedger.isParked else {
+            publishRuntimeStatus("disconnected", error: nil)
+            return
+        }
+        publishRuntimeStatus(
+            "disconnected",
+            error: ConnectionReportJournal.read()?.error?.message
+        )
+        // No transaction ran, so there is nothing of XDial's to absorb.
+        // Resume observing from the parked epoch's own Underlay: a network
+        // that changed meanwhile (for example across sleep) is then reported
+        // as a host epoch and earns its full budget.
+        guard let parkedUnderlay else {
+            captureParkedUnderlay(fallback: nil)
+            return
+        }
+        startParkedUnderlayMonitoring(baseline: parkedUnderlay)
+        scheduleParkedTail()
+        scheduleDeferredGrantIfNeeded()
+    }
+
+    private func scheduleParkedTail() {
+        parkedTailWorkItem?.cancel()
+        parkedTailWorkItem = nil
+        guard isAutomaticRecoveryParked,
+              let delay = automaticRecoveryLedger.nextTailDelay else {
+            parkedTailAt = nil
+            return
+        }
+        parkedTailAt = Date().addingTimeInterval(delay)
+        armParkedTailTimer()
+    }
+
+    private func armParkedTailTimer() {
+        parkedTailWorkItem?.cancel()
+        parkedTailWorkItem = nil
+        guard let parkedTailAt,
+              isAutomaticRecoveryParked,
+              !powerLifecycleGate.defersNetworkWork else {
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.parkedTailWorkItem = nil
+            guard self.parkedTailAt == parkedTailAt else { return }
+            if !self.startParkedSingleAttempt(.slowTail) {
+                // Busy with another attempt; re-parking reschedules.
+                self.parkedTailAt = nil
+            }
+        }
+        parkedTailWorkItem = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + max(0, parkedTailAt.timeIntervalSinceNow),
+            execute: work
+        )
+    }
+
+    private func scheduleDeferredGrantIfNeeded() {
+        deferredGrantWorkItem?.cancel()
+        deferredGrantWorkItem = nil
+        guard isAutomaticRecoveryParked,
+              !powerLifecycleGate.defersNetworkWork,
+              let deferred = automaticRecoveryLedger.parking?.deferredGrant
+        else {
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.deferredGrantWorkItem = nil
+            guard self.isAutomaticRecoveryParked else { return }
+            self.applyParkedRecoveryDecision(
+                self.automaticRecoveryLedger.reevaluateDeferredGrant(
+                    systemAsleep: self.powerLifecycleGate.defersNetworkWork,
+                    at: Date()
+                ),
+                source: "deferred-grant"
+            )
+        }
+        deferredGrantWorkItem = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now()
+                + max(0, deferred.notBefore.timeIntervalSinceNow),
+            execute: work
+        )
+    }
+
+    private func cancelParkedTimers() {
+        parkedTailWorkItem?.cancel()
+        parkedTailWorkItem = nil
+        parkedTailAt = nil
+        deferredGrantWorkItem?.cancel()
+        deferredGrantWorkItem = nil
+    }
+
+    private func clearParkedRecovery() {
+        stopParkedUnderlayMonitoring()
+        cancelParkedTimers()
+        parkedUnderlayCaptureToken = nil
+        parkedUnderlay = nil
+        parkedRecoveryTrigger = nil
+        automaticRecoveryLedger.endParking()
+    }
+
+    /// Quitting ends a parked recovery; close its incident so the journal
+    /// does not keep an open "parked" record for a process that is gone.
+    @objc private func applicationWillTerminate(_ notification: Notification) {
+        guard automaticRecoveryLedger.isParked else { return }
+        clearParkedRecovery()
+        if let incidentID = activeReconnectIncidentID {
+            ReconnectIncidentJournal.finish(
+                incidentID: incidentID,
+                outcome: "cancelled",
+                code: "application-quit"
+            )
+        }
+        activeReconnectIncidentID = nil
+    }
+
+    // MARK: - Stale committed generation
+
+    /// After an automatic network epoch's Switch finally failed, reports
+    /// whether the still-committed generation's default interface no longer
+    /// carries the current Underlay's default path (absent, or no longer the
+    /// default). Only a successful capture of the same settled epoch counts
+    /// as evidence.
+    func committedDefaultInterfaceIsStale(
+        expectedUnderlayFingerprint: String,
+        completion: @escaping (Bool) -> Void
+    ) {
+        guard manager?.connection.status == .connected,
+              let committed = activeUnderlay,
+              let transactionID = currentTransactionID,
+              activeScenarioSwitch == nil,
+              !automaticReconnectInProgress else {
+            completion(false)
+            return
+        }
+        HostUnderlayCapture.start { [weak self] result in
+            guard let self,
+                  case let .success(snapshot) = result,
+                  snapshot.epochFingerprint == expectedUnderlayFingerprint,
+                  self.currentTransactionID == transactionID,
+                  self.manager?.connection.status == .connected,
+                  self.activeScenarioSwitch == nil,
+                  !self.automaticReconnectInProgress else {
+                completion(false)
+                return
+            }
+            self.latestCapturedUnderlay = snapshot
+            let committedDefault = StaleCommittedGenerationPolicy.Interface(
+                name: committed.defaultInterface.name,
+                index: committed.defaultInterface.index
+            )
+            let currentInterfaces = snapshot.interfaces.map {
+                StaleCommittedGenerationPolicy.Interface(
+                    name: $0.name,
+                    index: $0.index
+                )
+            }
+            let stale = StaleCommittedGenerationPolicy.shouldEscalate(
+                switchFinallyFailed: true,
+                automaticEpoch: true,
+                committedDefaultInterface: committedDefault,
+                currentDefaultInterface: .init(
+                    name: snapshot.defaultInterface.name,
+                    index: snapshot.defaultInterface.index
+                ),
+                currentInterfaces: currentInterfaces
+            )
+            if stale {
+                let state = currentInterfaces.contains(committedDefault)
+                    ? "no longer the default"
+                    : "absent"
+                appLog(
+                    "Transparent Proxy committed generation default "
+                        + committed.defaultInterface.name
+                        + " is \(state) in the current Underlay "
+                        + "(default \(snapshot.defaultInterface.name)) "
+                        + "transaction=\(transactionID)"
+                )
+            }
+            completion(stale)
+        }
+    }
+
+    /// An attempt is scheduled (possibly held across sleep) or its Underlay
+    /// capture / settled preparation is running; it has no transaction yet.
+    private var automaticRecoveryAttemptPending: Bool {
+        automaticReconnectRetryToken != nil
+            || automaticReconnectPreparationGate.token != nil
+    }
+
+    private func handleAutomaticReconnectAfterDisconnect(
+        report: ConnectionReport?
+    ) {
+        switch automaticRecoveryOutcomeGate.decide(
+            recoveryInProgress: automaticReconnectInProgress,
+            attemptPending: automaticRecoveryAttemptPending,
+            report: report,
+            currentTransactionID: currentTransactionID,
+            systemSessionInactive:
+                Self.systemSessionState(manager) != .active
+        ) {
+        case .notRecovering:
+            return
+        case .awaitOutcome:
+            publishRuntimeStatus("reconnecting", error: nil)
+            return
+        case .attemptOutcome:
+            break
+        }
+        guard let report else { return }
+        // Consumed: a duplicate of this report decides nothing further, and
+        // the decided attempt's transaction can no longer prove recovery.
+        automaticRecoveryOutcomeGate.reset()
+        automaticReconnectTransactionID = nil
+        consumedRecoveryTransactionID = report.transactionID
+        let outcomeMessage = recoveryOutcomeMessage(report)
+        guard let trigger = automaticReconnectTrigger else {
+            finishAutomaticReconnect(
+                report: report,
+                message: outcomeMessage
+            )
+            return
+        }
+        // A wake or slow-tail attempt is a single attempt inside the parked
+        // epoch; its failure re-parks instead of opening budget retries.
+        if automaticReconnectAttemptKind?.isSingleParkedAttempt != true,
+           let delay = automaticReconnectRetryPolicy.delay(
             after: report,
-            attemptsUsed: automaticReconnectAttemptBudget.attemptsUsed,
+            attemptsUsed: automaticRecoveryLedger.attemptsUsed,
             trigger: trigger
         ) {
             scheduleAutomaticReconnectRetry(
                 failedTransactionID: report.transactionID,
-                delay: delay
+                failureCode: report.error?.code,
+                delay: delay,
+                outcomeReport: report
             )
             publishRuntimeStatus("reconnecting", error: nil)
             return
@@ -3009,47 +4266,66 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
 
         finishAutomaticReconnect(
             report: report,
-            message: report.error?.message
+            message: outcomeMessage
         )
     }
 
+    /// Schedules the next attempt. Without an explicit `kind` it is the next
+    /// budget attempt; an Underlay wait reschedules the same kind, so waiting
+    /// never consumes budget nor turns a wake / tail attempt into a budget one.
     private func scheduleAutomaticReconnectRetry(
         failedTransactionID: String,
+        failureCode: String? = nil,
         delay: TimeInterval,
-        recordSchedule: Bool = true
+        recordSchedule: Bool = true,
+        kind requestedKind: AutomaticRecoveryAttemptKind? = nil,
+        outcomeReport: ConnectionReport? = nil
     ) {
         guard automaticReconnectRetryWorkItem == nil,
               automaticReconnectRetryToken == nil,
               automaticReconnectPreparationGate.token == nil else {
             return
         }
-        guard let retryNumber =
-            automaticReconnectAttemptBudget.nextAttempt else {
-            finishAutomaticReconnect(
-                report: ConnectionReportJournal.read(),
-                message: ConnectionReportJournal.read()?.error?.message
-            )
-            return
+        let kind: AutomaticRecoveryAttemptKind
+        if let requestedKind {
+            kind = requestedKind
+        } else {
+            guard let retryNumber =
+                automaticRecoveryLedger.nextAttempt else {
+                // No budget left for the failure just decided (or for the
+                // episode that just opened in an exhausted epoch).
+                let report = outcomeReport ?? ConnectionReportJournal.read()
+                finishAutomaticReconnect(
+                    report: report,
+                    message: recoveryOutcomeMessage(report)
+                )
+                return
+            }
+            kind = .budget(retryNumber)
         }
-        if recordSchedule, let incidentID = activeReconnectIncidentID {
-            ReconnectIncidentJournal.append(
-                incidentID: incidentID,
-                type: "retry-scheduled",
-                attempt: retryNumber,
-                transactionID: failedTransactionID,
-                message: "Retry scheduled after \(delay)s"
-            )
-        }
-        if recordSchedule {
+        automaticRecoveryOutcomeGate.attemptScheduled()
+        if recordSchedule,
+           case let .budget(retryNumber) = kind {
+            if let incidentID = activeReconnectIncidentID {
+                ReconnectIncidentJournal.recordRetryScheduled(
+                    incidentID: incidentID,
+                    attempt: retryNumber,
+                    failedTransactionID: failedTransactionID,
+                    failureCode: failureCode,
+                    delay: delay
+                )
+            }
             appLog(
                 "Transparent Proxy automatic reconnect retry "
-                    + "\(retryNumber) scheduled after \(delay)s"
+                    + "\(retryNumber) scheduled after \(delay)s "
+                    + "failed-transaction=\(failedTransactionID) code="
+                    + ReconnectIncidentFailureCode.recordable(failureCode)
             )
         }
         let token = UUID()
         automaticReconnectRetryToken = token
         automaticReconnectRetryAt = Date().addingTimeInterval(delay)
-        automaticReconnectRetryAttempt = retryNumber
+        automaticReconnectRetryKind = kind
         automaticReconnectRetryFailedTransactionID =
             failedTransactionID
         let work = DispatchWorkItem { [weak self] in
@@ -3065,13 +4341,20 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         )
     }
 
+    /// "Retry now": runs a scheduled retry immediately, or — while parked —
+    /// grants a fresh user budget and starts its first attempt at once.
     @discardableResult
     func retryAutomaticReconnectNow() -> Bool {
-        guard !powerLifecycleGate.defersNetworkWork,
-              let token = automaticReconnectRetryToken else {
-            return false
+        guard !powerLifecycleGate.defersNetworkWork else { return false }
+        if let token = automaticReconnectRetryToken {
+            performScheduledAutomaticReconnectRetry(token: token)
+            return true
         }
-        performScheduledAutomaticReconnectRetry(token: token)
+        guard isAutomaticRecoveryParked else { return false }
+        applyParkedRecoveryDecision(
+            automaticRecoveryLedger.userRetry(at: Date()),
+            source: "user"
+        )
         return true
     }
 
@@ -3082,7 +4365,7 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
             automaticReconnectRetryToken == token,
             let failedTransactionID =
                 automaticReconnectRetryFailedTransactionID,
-            let retryNumber = automaticReconnectRetryAttempt
+            let scheduledKind = automaticReconnectRetryKind
         else {
             return
         }
@@ -3093,15 +4376,19 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         }
         automaticReconnectRetryToken = nil
         automaticReconnectRetryAt = nil
-        automaticReconnectRetryAttempt = nil
+        automaticReconnectRetryKind = nil
         automaticReconnectRetryFailedTransactionID = nil
+        guard automaticReconnectInProgress else { return }
         guard
-            automaticReconnectInProgress,
             currentTransactionID == failedTransactionID,
             requestedProfileJSON != nil,
             let manager,
-            startIntentID != nil,
-            let preparationID = automaticReconnectPreparationGate.begin()
+            startIntentID != nil
+        else {
+            abandonScheduledAttempt(scheduledKind)
+            return
+        }
+        guard let preparationID = automaticReconnectPreparationGate.begin()
         else {
             return
         }
@@ -3124,7 +4411,8 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                       let handler = self.automaticReconnectPreparationHandler else {
                     self.rescheduleAutomaticReconnectPreparation(
                         preparationID: preparationID,
-                        failedTransactionID: failedTransactionID
+                        failedTransactionID: failedTransactionID,
+                        kind: scheduledKind
                     )
                     return
                 }
@@ -3134,8 +4422,14 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                           self.automaticReconnectPreparationGate
                             .isCurrent(preparationID),
                           self.startIntentID == intentID,
-                          self.currentTransactionID == failedTransactionID,
                           self.automaticReconnectInProgress else {
+                        return
+                    }
+                    guard self.currentTransactionID == failedTransactionID
+                    else {
+                        _ = self.automaticReconnectPreparationGate
+                            .finish(preparationID)
+                        self.abandonScheduledAttempt(scheduledKind)
                         return
                     }
                     guard !self.powerLifecycleGate.defersNetworkWork,
@@ -3145,7 +4439,8 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                             == prepared.underlayFingerprint else {
                         self.rescheduleAutomaticReconnectPreparation(
                             preparationID: preparationID,
-                            failedTransactionID: failedTransactionID
+                            failedTransactionID: failedTransactionID,
+                            kind: scheduledKind
                         )
                         return
                     }
@@ -3154,11 +4449,26 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                     guard self.automaticReconnectPreparationGate
                         .finish(preparationID) else { return }
                     self.automaticReconnectUnderlayWaitEvidence = nil
-                    self.requestedProfileJSON = prepared.profileJSON
-                    guard self.automaticReconnectAttemptBudget.recordStarted(
-                        retryNumber
+                    guard let attemptKind = self.resolvePreparedAttemptKind(
+                        scheduledKind,
+                        prepared: prepared
                     ) else {
                         return
+                    }
+                    self.requestedProfileJSON = prepared.profileJSON
+                    switch attemptKind {
+                    case let .budget(retryNumber):
+                        guard self.automaticRecoveryLedger.recordStarted(
+                            retryNumber
+                        ) else {
+                            self.abandonScheduledAttempt(attemptKind)
+                            return
+                        }
+                    case .tail:
+                        self.automaticRecoveryLedger
+                            .recordTailAttemptStarted()
+                    case .wake:
+                        break
                     }
                     do {
                         let transactionID = try self.beginTransaction(
@@ -3166,13 +4476,26 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                         )
                         self.automaticReconnectTransactionID =
                             transactionID
+                        self.automaticReconnectAttemptKind = attemptKind
+                        // From here only this transaction's settled report
+                        // is the attempt's outcome.
+                        self.automaticRecoveryOutcomeGate.await(transactionID)
                         if let incidentID = self.activeReconnectIncidentID {
-                            ReconnectIncidentJournal.append(
-                                incidentID: incidentID,
-                                type: "retry-started",
-                                attempt: retryNumber,
-                                transactionID: transactionID
-                            )
+                            if case let .budget(retryNumber) = attemptKind {
+                                ReconnectIncidentJournal.append(
+                                    incidentID: incidentID,
+                                    type: "retry-started",
+                                    attempt: retryNumber,
+                                    transactionID: transactionID
+                                )
+                            } else {
+                                ReconnectIncidentJournal
+                                    .recordSingleAttemptStarted(
+                                        incidentID: incidentID,
+                                        kind: attemptKind,
+                                        transactionID: transactionID
+                                    )
+                            }
                         }
                         self.updateReport(transactionID: transactionID) {
                             $0.updateTask(
@@ -3182,12 +4505,16 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                             $0.setState(.preparing)
                         }
                     } catch {
-                        self.publishFailure(error)
+                        self.failAutomaticRecoveryBeforeTransaction(
+                            error,
+                            attempt: attemptKind
+                        )
                         return
                     }
                     appLog(
-                        "Transparent Proxy automatic reconnect retry "
-                            + "\(retryNumber) captured default="
+                        "Transparent Proxy automatic reconnect "
+                            + "\(attemptKind.name) attempt "
+                            + "\(Self.attemptNumber(attemptKind)) captured default="
                             + stableSnapshot.defaultInterface.name
                     )
                     self.publishRuntimeStatus("reconnecting", error: nil)
@@ -3214,9 +4541,19 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                     failedTransactionID: failedTransactionID,
                     delay: self.automaticReconnectRetryPolicy
                         .underlayWaitRetryDelay,
-                    recordSchedule: false
+                    recordSchedule: false,
+                    kind: scheduledKind
                 )
             }
+        }
+    }
+
+    private static func attemptNumber(
+        _ kind: AutomaticRecoveryAttemptKind
+    ) -> Int {
+        switch kind {
+        case let .budget(number), let .tail(number): number
+        case .wake: 0
         }
     }
 
@@ -3241,7 +4578,8 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
 
     private func rescheduleAutomaticReconnectPreparation(
         preparationID: UUID,
-        failedTransactionID: String
+        failedTransactionID: String,
+        kind: AutomaticRecoveryAttemptKind
     ) {
         guard automaticReconnectPreparationGate.finish(preparationID) else {
             return
@@ -3249,14 +4587,15 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         scheduleAutomaticReconnectRetry(
             failedTransactionID: failedTransactionID,
             delay: automaticReconnectRetryPolicy.underlayWaitRetryDelay,
-            recordSchedule: false
+            recordSchedule: false,
+            kind: kind
         )
     }
 
     private func resumeAutomaticReconnectRetryAfterWake() {
         guard automaticReconnectRetryWorkItem == nil,
               let token = automaticReconnectRetryToken,
-              automaticReconnectRetryAttempt != nil,
+              automaticReconnectRetryKind != nil,
               automaticReconnectRetryFailedTransactionID != nil else {
             return
         }
@@ -3278,21 +4617,63 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         report: ConnectionReport?,
         message: String?
     ) {
+        // Exhausted only when the last failure would still have qualified; a
+        // terminal or unknown code stops the recovery even on the last attempt.
+        let failureQualified = report.map { report in
+            automaticReconnectTrigger.map {
+                automaticReconnectRetryPolicy.qualifies(report, trigger: $0)
+            } ?? false
+        } ?? true
+        let failedAttempt = automaticReconnectAttemptKind
+        let singleParkedAttempt =
+            failedAttempt?.isSingleParkedAttempt == true
         let exhausted =
-            automaticReconnectAttemptBudget.attemptsUsed
-                >= automaticReconnectRetryPolicy.maxAttempts
+            automaticRecoveryLedger.isExhausted
+                && failureQualified
+                && !singleParkedAttempt
+        let originalTrigger = automaticReconnectTrigger
+        let failureCode = report?.error?.code ?? ""
+        appLog(
+            "Transparent Proxy automatic reconnect "
+                + (exhausted
+                    ? "exhausted"
+                    : singleParkedAttempt
+                        ? "\(failedAttempt?.name ?? "single") attempt failed"
+                        : "stopped")
+                + " attempts=\(automaticRecoveryLedger.attemptsUsed)"
+                + " transaction=\(report?.transactionID ?? "")"
+                + " code="
+                + ReconnectIncidentFailureCode.recordable(failureCode)
+        )
         automaticReconnectInProgress = false
         automaticReconnectTrigger = nil
+        automaticReconnectAttemptKind = nil
         automaticReconnectTransactionID = nil
         automaticReconnectUnderlayWaitEvidence = nil
-        networkExtensionSessionTransactionID = nil
         cancelAutomaticReconnectRetry(resetAttempts: false)
+        // A network-related failure that used up the epoch's budget, or that
+        // ended a wake / tail attempt inside the parked epoch, parks with the
+        // intent kept. Identity, configuration and unclassified failures stop
+        // here with their own error and end any parking.
+        if failureQualified,
+           exhausted || singleParkedAttempt,
+           hostHoldsConnectionIntent,
+           let report,
+           enterParkedRecovery(
+               report: report,
+               failedAttempt: failedAttempt,
+               originalTrigger: originalTrigger,
+               message: message
+           ) {
+            return
+        }
+        clearParkedRecovery()
         if let incidentID = activeReconnectIncidentID {
             ReconnectIncidentJournal.finish(
                 incidentID: incidentID,
                 outcome: exhausted ? "exhausted" : "failed",
                 transactionID: report?.transactionID ?? "",
-                code: report?.error?.code ?? "",
+                code: failureCode,
                 message: message ?? ""
             )
         }
@@ -3311,10 +4692,11 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         automaticReconnectRetryWorkItem = nil
         automaticReconnectRetryToken = nil
         automaticReconnectRetryAt = nil
-        automaticReconnectRetryAttempt = nil
+        automaticReconnectRetryKind = nil
         automaticReconnectRetryFailedTransactionID = nil
+        automaticRecoveryOutcomeGate.reset()
         if resetAttempts {
-            automaticReconnectAttemptBudget.reset()
+            automaticRecoveryLedger.stableReset()
         }
     }
 
@@ -3330,6 +4712,10 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         guard request === activationRequest,
               activationPurpose == .installation else { return }
         activationStatusHandler?(.waitingForApproval)
+        Self.openExtensionApprovalSettings()
+    }
+
+    static func openExtensionApprovalSettings() {
         if let url = URL(
             string:
                 "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
@@ -3425,6 +4811,17 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
             finishActivation(.success(()))
         case .activate:
             submitExtensionActivation()
+        case let .newerActive(activeVersion):
+            // Installing an older host over a newer one, by any route, leaves
+            // the newer extension in place; only an uninstall clears it.
+            let error = ManagerError.newerExtensionActive(
+                activeVersion: activeVersion,
+                bundledVersion: expectedVersion
+            )
+            if phase == .connection {
+                activationStatusHandler?(.failed(error.localizedDescription))
+            }
+            finishActivation(.failure(error))
         case .unavailable:
             let error = ManagerError.extensionVerificationFailed(
                 expectedVersion: expectedVersion
@@ -3455,45 +4852,31 @@ private struct HostUnderlaySnapshot {
     let interfaces: [HostPathInterfaceSnapshot]
     let interfacesJSON: String
     let systemDNSJSON: String
+    /// Comparison facts sampled together with the snapshot above. The
+    /// Provider receives only the opaque `pathIdentity`, never these facts.
+    let identity: HostUnderlayIdentity
 
     /// Exact canonical identity for coalescing host notifications. This value
     /// is never logged, persisted, sent to Provider, or exposed by Debug.
     var epochFingerprint: String {
-        ([
-            "\(defaultInterface.index):\(defaultInterface.name)",
-            canonicalInterfaceKeys.joined(separator: ","),
-            systemDNSJSON,
-        ]).joined(separator: "\u{1F}")
+        identity.epochFingerprint
+    }
+
+    /// Opaque equality token for the default path (interface, its IPv4
+    /// addresses, default routers). The Provider compares it across
+    /// generations to decide whether established TCP flows remain valid.
+    var pathIdentity: String {
+        identity.pathIdentity
     }
 
     func isEquivalent(to other: HostUnderlaySnapshot) -> Bool {
-        defaultInterface.name == other.defaultInterface.name
-            && defaultInterface.index == other.defaultInterface.index
-            && canonicalInterfaceKeys == other.canonicalInterfaceKeys
-            && systemDNSJSON == other.systemDNSJSON
+        identity == other.identity
     }
 
     func differenceKinds(
         comparedTo other: HostUnderlaySnapshot
     ) -> [String] {
-        var kinds: [String] = []
-        if defaultInterface.name != other.defaultInterface.name
-            || defaultInterface.index != other.defaultInterface.index {
-            kinds.append("default-interface")
-        }
-        if canonicalInterfaceKeys != other.canonicalInterfaceKeys {
-            kinds.append("interface-set")
-        }
-        if systemDNSJSON != other.systemDNSJSON {
-            kinds.append("system-dns")
-        }
-        return kinds
-    }
-
-    private var canonicalInterfaceKeys: [String] {
-        interfaces.map {
-            "\($0.index):\($0.name):\($0.type)"
-        }.sorted()
+        identity.differenceKinds(comparedTo: other.identity)
     }
 }
 
@@ -3513,8 +4896,7 @@ private struct HostUnderlayCaptureError: LocalizedError {
 private final class HostUnderlayCapture {
     private let monitor = NWPathMonitor()
     private let completion: (Result<HostUnderlaySnapshot, Error>) -> Void
-    private var finished = false
-    private var latestEvidence: HostUnderlayCaptureEvidence?
+    private var resolution = HostUnderlayCaptureResolution()
 
     private init(
         completion: @escaping (
@@ -3541,12 +4923,12 @@ private final class HostUnderlayCapture {
         }
         monitor.start(queue: .global(qos: .userInitiated))
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [self] in
-            let evidence = latestEvidence ?? .missingPathUpdate
+            guard let evidence = resolution.expire() else { return }
             appLog(
                 "Transparent Proxy host Underlay capture timed out "
                     + evidence.logSummary
             )
-            finish(.failure(HostUnderlayCaptureError(
+            deliver(.failure(HostUnderlayCaptureError(
                 evidence: evidence
             )))
         }
@@ -3555,7 +4937,7 @@ private final class HostUnderlayCapture {
     private func consume(_ path: Network.NWPath) {
         let evaluation = Self.evaluateSnapshot(for: path)
         if let evidence = evaluation.evidence {
-            latestEvidence = evidence
+            resolution.observe(evidence)
         }
         guard let result = evaluation.result else { return }
         finish(result)
@@ -3643,20 +5025,156 @@ private final class HostUnderlayCapture {
                 )
             )
         }
+        guard let interfaceAddresses = Self.captureInterfaceAddresses() else {
+            // 地址快照缺失不能当作“默认接口没有地址”，否则会伪造一次换网。
+            return HostUnderlaySnapshotEvaluation(
+                result: nil,
+                evidence: HostUnderlayCaptureEvidence(
+                    schemaVersion: 1,
+                    reason: .snapshotEncodingFailed,
+                    pathStatus: pathStatus,
+                    routeInterface: routeInterfaceName,
+                    candidateInterfaces: candidateNames,
+                    invalidCandidateInterfaces: [],
+                    routeError: "interface address snapshot failed"
+                )
+            )
+        }
         guard let systemDNSJSON = Self.captureSystemDNSJSON() else {
             return HostUnderlaySnapshotEvaluation(
                 result: .failure(ManagerError.systemDNSUnavailable),
                 evidence: nil
             )
         }
+        let identity = HostUnderlayIdentity(
+            defaultInterface: HostUnderlayIdentity.Interface(
+                name: defaultInterface.name,
+                index: defaultInterface.index,
+                type: defaultInterface.type
+            ),
+            interfaces: interfaces.map {
+                HostUnderlayIdentity.Interface(
+                    name: $0.name,
+                    index: $0.index,
+                    type: $0.type
+                )
+            },
+            systemDNSJSON: systemDNSJSON,
+            interfaceAddresses: interfaceAddresses,
+            routers: Self.captureDefaultRouters()
+        )
         return HostUnderlaySnapshotEvaluation(
             result: .success(HostUnderlaySnapshot(
                 defaultInterface: defaultInterface,
                 interfaces: interfaces,
                 interfacesJSON: interfacesJSON,
-                systemDNSJSON: systemDNSJSON
+                systemDNSJSON: systemDNSJSON,
+                identity: identity
             )),
             evidence: nil
+        )
+    }
+
+    /// Kernel interface addresses at the same sampling point as the default
+    /// route and NWPath. `HostUnderlayIdentity` keeps only what identifies the
+    /// default path; this reader does not filter by interface name or type.
+    private static func captureInterfaceAddresses()
+        -> [HostInterfaceAddressFact]?
+    {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0 else {
+            return nil
+        }
+        guard let first = head else {
+            return []
+        }
+        defer { freeifaddrs(head) }
+        var facts: [HostInterfaceAddressFact] = []
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = cursor {
+            defer { cursor = entry.pointee.ifa_next }
+            guard let socketAddress = entry.pointee.ifa_addr else {
+                continue
+            }
+            let name = String(cString: entry.pointee.ifa_name)
+            switch Int32(socketAddress.pointee.sa_family) {
+            case AF_INET:
+                var buffer = [CChar](
+                    repeating: 0,
+                    count: Int(INET_ADDRSTRLEN)
+                )
+                let rendered = socketAddress.withMemoryRebound(
+                    to: sockaddr_in.self,
+                    capacity: 1
+                ) { pointer -> Bool in
+                    var address = pointer.pointee.sin_addr
+                    return inet_ntop(
+                        AF_INET,
+                        &address,
+                        &buffer,
+                        socklen_t(buffer.count)
+                    ) != nil
+                }
+                if rendered {
+                    facts.append(HostInterfaceAddressFact(
+                        interfaceName: name,
+                        family: .ipv4,
+                        address: String(cString: buffer)
+                    ))
+                }
+            case AF_INET6:
+                var buffer = [CChar](
+                    repeating: 0,
+                    count: Int(INET6_ADDRSTRLEN)
+                )
+                let rendered = socketAddress.withMemoryRebound(
+                    to: sockaddr_in6.self,
+                    capacity: 1
+                ) { pointer -> Bool in
+                    var address = pointer.pointee.sin6_addr
+                    return inet_ntop(
+                        AF_INET6,
+                        &address,
+                        &buffer,
+                        socklen_t(buffer.count)
+                    ) != nil
+                }
+                if rendered {
+                    facts.append(HostInterfaceAddressFact(
+                        interfaceName: name,
+                        family: .ipv6,
+                        address: String(cString: buffer)
+                    ))
+                }
+            default:
+                continue
+            }
+        }
+        return facts
+    }
+
+    /// The primary service's default routers as configd publishes them. A
+    /// missing key is a fact (for example an IPv6-only or link-local network),
+    /// not a failed capture.
+    private static func captureDefaultRouters() -> HostDefaultRouterFacts {
+        func router(_ key: String, _ property: CFString) -> String? {
+            guard let state = SCDynamicStoreCopyValue(
+                nil,
+                key as CFString
+            ) as? [String: Any] else {
+                return nil
+            }
+            return state[property as String] as? String
+        }
+        return HostDefaultRouterFacts(
+            ipv4: router(
+                "State:/Network/Global/IPv4",
+                kSCPropNetIPv4Router
+            ),
+            ipv6: router(
+                "State:/Network/Global/IPv6",
+                kSCPropNetIPv6Router
+            )
         )
     }
 
@@ -3678,10 +5196,15 @@ private final class HostUnderlayCapture {
     private func finish(
         _ result: Result<HostUnderlaySnapshot, Error>
     ) {
-        guard !finished else {
+        guard resolution.resolve() else {
             return
         }
-        finished = true
+        deliver(result)
+    }
+
+    private func deliver(
+        _ result: Result<HostUnderlaySnapshot, Error>
+    ) {
         monitor.pathUpdateHandler = nil
         monitor.cancel()
         completion(result)
@@ -3757,20 +5280,42 @@ private final class HostUnderlayCapture {
 /// 抖动；该情况继续由已提交事务及 Line 局部恢复负责。
 private final class HostUnderlayMonitor {
     private let monitor = NWPathMonitor()
+    /// The newest snapshot already reported; equivalent samples are not
+    /// reported again.
     private let baseline: HostUnderlaySnapshot
+    /// What the running state was decided on: the committed generation's
+    /// Underlay, or the parked epoch's. Only this proves after a wake that
+    /// nothing changed.
+    private let committedBaseline: HostUnderlaySnapshot
     private let onChange: (HostUnderlaySnapshot, Bool) -> Void
     private var pathTransition = UnderlayPathTransitionState()
     private var pendingChange: DispatchWorkItem?
     private var lastSystemWakeAt: Date?
     private var systemSleepGate = SystemSleepNetworkEpochGate()
     private var cancelled = false
+    private var factStore: SCDynamicStore?
+
+    /// Weak bridge for configd's C callback; owned by the store's context.
+    private final class FactObserver {
+        weak var monitor: HostUnderlayMonitor?
+
+        init(_ monitor: HostUnderlayMonitor) {
+            self.monitor = monitor
+        }
+    }
 
     init(
         baseline: HostUnderlaySnapshot,
+        committedBaseline: HostUnderlaySnapshot,
         onChange: @escaping (HostUnderlaySnapshot, Bool) -> Void
     ) {
         self.baseline = baseline
+        self.committedBaseline = committedBaseline
         self.onChange = onChange
+    }
+
+    deinit {
+        stopFactNotifications()
     }
 
     func start() {
@@ -3780,6 +5325,7 @@ private final class HostUnderlayMonitor {
             }
         }
         monitor.start(queue: .global(qos: .utility))
+        startFactNotifications()
     }
 
     func cancel() {
@@ -3788,6 +5334,84 @@ private final class HostUnderlayMonitor {
         pendingChange = nil
         monitor.pathUpdateHandler = nil
         monitor.cancel()
+        stopFactNotifications()
+    }
+
+    /// NWPath does not promise a callback when only the default router, the
+    /// system resolvers or a configd-managed interface address change on an
+    /// unchanged interface. configd publishes each of those facts; watching
+    /// the same keys the snapshot reads gives every fingerprint fact a change
+    /// source. Read-only: nothing is written to the dynamic store.
+    private func startFactNotifications() {
+        guard factStore == nil, !cancelled else { return }
+        let observer = Unmanaged.passRetained(FactObserver(self))
+        var context = SCDynamicStoreContext(
+            version: 0,
+            info: observer.toOpaque(),
+            retain: nil,
+            release: { info in
+                Unmanaged<FactObserver>.fromOpaque(info).release()
+            },
+            copyDescription: nil
+        )
+        guard let store = SCDynamicStoreCreate(
+            nil,
+            "XDial host Underlay" as CFString,
+            { _, _, info in
+                guard let info else { return }
+                Unmanaged<FactObserver>.fromOpaque(info)
+                    .takeUnretainedValue()
+                    .monitor?
+                    .factsChanged()
+            },
+            &context
+        ) else {
+            observer.release()
+            return
+        }
+        let keys = [
+            "State:/Network/Global/IPv4",
+            "State:/Network/Global/IPv6",
+            "State:/Network/Global/DNS",
+        ] as CFArray
+        let patterns = ["State:/Network/Interface/[^/]+/IPv4"] as CFArray
+        guard
+            SCDynamicStoreSetNotificationKeys(store, keys, patterns),
+            SCDynamicStoreSetDispatchQueue(store, .main)
+        else {
+            return
+        }
+        factStore = store
+    }
+
+    private func stopFactNotifications() {
+        if let factStore {
+            SCDynamicStoreSetDispatchQueue(factStore, nil)
+        }
+        factStore = nil
+    }
+
+    /// Only re-samples. It never cancels a pending change and never feeds the
+    /// path transition state, so NWPath edges (unsatisfied / restored) keep
+    /// their meaning; an equivalent snapshot is ignored here.
+    private func factsChanged() {
+        guard
+            !cancelled,
+            pendingChange == nil,
+            systemSleepGate.observeNetworkSignal() == .evaluateCurrentPath
+        else {
+            return
+        }
+        let path = monitor.currentPath
+        guard
+            path.status == .satisfied,
+            let result = HostUnderlayCapture.snapshotResult(for: path),
+            case let .success(snapshot) = result,
+            !snapshot.isEquivalent(to: baseline)
+        else {
+            return
+        }
+        scheduleChange(allowEquivalentSnapshot: false)
     }
 
     func noteSystemWake(at date: Date = Date()) {
@@ -3885,7 +5509,9 @@ private final class HostUnderlayMonitor {
             }
             if SystemWakeUnderlayPolicy.suppressesEquivalentRestoration(
                 connectivityRestored: allowEquivalentSnapshot,
-                snapshotMatchesBaseline: snapshotMatchesBaseline,
+                snapshotMatchesBaseline: snapshot.isEquivalent(
+                    to: self.committedBaseline
+                ),
                 secondsSinceSystemWake: secondsSinceSystemWake
             ) {
                 self.lastSystemWakeAt = nil
@@ -3904,6 +5530,7 @@ private final class HostUnderlayMonitor {
             self.cancelled = true
             self.monitor.pathUpdateHandler = nil
             self.monitor.cancel()
+            self.stopFactNotifications()
             self.onChange(snapshot, allowEquivalentSnapshot)
         }
         pendingChange = work
@@ -3999,27 +5626,6 @@ private final class HostCompletionGate<Value> {
     }
 }
 
-/// Separate host-side Switch fact projection. It deliberately does not replace
-/// the authoritative committed ConnectionReport while a candidate is pending
-/// or when that candidate fails.
-struct HostScenarioSwitchProjection: Equatable {
-    let status: String
-    let fromScenarioID: String
-    let toScenarioID: String
-    let sourceCommittedTransactionID: String
-    let candidateTransactionID: String
-    let activeCommittedTransactionID: String
-    let inFlight: Bool
-    /// Credential-free task state for the candidate generation. It is a
-    /// presentation sidecar, never the committed runtime fact.
-    let candidateReport: ConnectionReport
-    /// Public Line IDs only. Opaque runtime identities never leave Provider
-    /// memory or enter this host/Debug projection.
-    let reusedLineIDs: [String]
-    let code: String?
-    let message: String?
-}
-
 private struct HostScenarioSwitch {
     let requestID: String
     let sourceTransactionID: String
@@ -4062,6 +5668,7 @@ private enum ManagerError: LocalizedError {
     case underlayUnavailable
     case systemDNSUnavailable
     case extensionVerificationFailed(expectedVersion: String)
+    case newerExtensionActive(activeVersion: String, bundledVersion: String)
     case deactivationDeferredBySystem
     case rebootRequired
     case stopTimedOut
@@ -4071,7 +5678,7 @@ private enum ManagerError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .activationInProgress:
-            "XDial 网络扩展正在启用，请稍候"
+            "\(XDialBuildIdentity.transparentProxyDisplayName) 正在启用，请稍候"
         case .missingProfile:
             "当前配置为空，无法启动"
         case .missingTransaction:
@@ -4101,17 +5708,20 @@ private enum ManagerError: LocalizedError {
         case .systemDNSUnavailable:
             "无法读取 XDial 启动前的系统 DNS"
         case let .extensionVerificationFailed(expectedVersion):
-            "macOS 未登记并启用当前 XDial 网络扩展（build \(expectedVersion)）；请先完成 XDial 安装"
+            "macOS 未登记并启用当前 \(XDialBuildIdentity.transparentProxyDisplayName)（build \(expectedVersion)）；请先完成 XDial 安装"
+        case let .newerExtensionActive(activeVersion, bundledVersion):
+            "macOS 中已有构建号更高的 \(XDialBuildIdentity.transparentProxyDisplayName)（build \(activeVersion)，可能来自 beta），"
+                + "不会换成当前 App 带的 build \(bundledVersion)；请先在 \(XDialBuildIdentity.applicationDisplayName) 内卸载（不勾选删除数据），再安装这个版本"
         case .deactivationDeferredBySystem:
-            "macOS 仍在占用 XDial 网络扩展；请退出其他正在运行的 XDial 后重试卸载"
+            "macOS 仍在占用 \(XDialBuildIdentity.transparentProxyDisplayName)；请退出其他正在运行的 XDial 后重试卸载"
         case .rebootRequired:
-            "XDial 网络扩展需要重启 macOS 后才能启用"
+            "\(XDialBuildIdentity.transparentProxyDisplayName) 需要重启 macOS 后才能启用"
         case .stopTimedOut:
             "旧的 XDial 网络会话未能在 10 秒内断开"
         case .startTimedOut:
             "XDial 数据面未能在 45 秒内启动"
         case .unknownStatus:
-            "XDial 网络扩展返回了未知状态"
+            "\(XDialBuildIdentity.transparentProxyDisplayName) 返回了未知状态"
         }
     }
 }

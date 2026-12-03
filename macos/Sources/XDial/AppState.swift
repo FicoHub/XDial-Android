@@ -55,7 +55,15 @@ final class AppState: ObservableObject {
     private var configurationChanges =
         ConfigurationDirtyTracker<RuntimeConfigurationSignature>()
 
-    var configDirty: Bool { configDirtyFlag && engineHoldsSnapshot }
+    var configDirty: Bool {
+        (configDirtyFlag && engineHoldsSnapshot)
+            || localSOCKSShare.ingressRequiresReconnect
+    }
+
+    /// 当前已提交连接的入口；未连接时为 nil。
+    var committedIngress: ConnectionIngress? {
+        localSOCKSShare.committedIngress
+    }
 
     @Published var language: Lang {
         didSet {
@@ -87,6 +95,15 @@ final class AppState: ObservableObject {
     }
 
     lazy var engine = GoEngine.shared
+    lazy var localSOCKSShare = LocalSOCKSShareController(
+        defaults: xdialDefaults
+    ) { [weak self] request, completion in
+        guard let self else {
+            completion(.failure(CocoaError(.userCancelled)))
+            return
+        }
+        self.engine.sendLocalSOCKSShare(request, completion: completion)
+    }
     lazy var installation = InstallationCoordinator.shared
     private var engineSubs = Set<AnyCancellable>()
     private var sleepObserver: NSObjectProtocol?
@@ -123,6 +140,9 @@ final class AppState: ObservableObject {
     private let networkEpochIDPrefix =
         "host-" + UUID().uuidString.lowercased()
     private var ssidScenarioSelection = SSIDScenarioSelectionState()
+    /// Sampled together with `currentSSID`; it never enters UI, Debug or the
+    /// network epoch fingerprint.
+    private var currentWiFiLink: WiFiLinkState = .unknown
     private var networkEpochSSIDSelectionReason = "ssid-unavailable"
     private var automaticReconnectPreparation:
         ((AutomaticReconnectPreparation?) -> Void)?
@@ -137,13 +157,14 @@ final class AppState: ObservableObject {
                 self?.handleWiFiSSIDSettling()
             }
         },
-        onUpdate: { [weak self] ssid, accessState, revision in
+        onUpdate: { [weak self] ssid, accessState, link, revision in
             Task { @MainActor [weak self] in
                 guard let self,
                       self.wifiSSIDMonitor.isCurrentUpdate(revision) else { return }
                 self.handleWiFiSSIDUpdate(
                     ssid: ssid,
-                    accessState: accessState
+                    accessState: accessState,
+                    link: link
                 )
             }
         }
@@ -191,6 +212,12 @@ final class AppState: ObservableObject {
     }
     var automaticReconnectState: AutomaticReconnectRuntimeState {
         engine.automaticReconnectState
+    }
+
+    /// Full recovery exhausted its budget and waits for a network change;
+    /// the Popover offers an immediate retry with a fresh budget.
+    var showsParkedRecoveryNotice: Bool {
+        engine.isAutomaticRecoveryParked && !isConnected && !isBusy
     }
 
     var presentedConnectionReport: ConnectionReport? {
@@ -414,31 +441,44 @@ final class AppState: ObservableObject {
         guard !engine.isBusy else { return false }
         guard installation.isReady else { return false }
         guard let scenario = activeScenario else { return false }
-        return hasRequiredCredentials(for: scenario)
+        return connectionBlocker(for: scenario) == nil
     }
 
-    private func hasRequiredCredentials(for scenario: Scenario, in candidate: Profile? = nil) -> Bool {
-        let profile = candidate ?? self.profile
-        // Empty Scenarios are valid drafts, but connecting them would make the
-        // Go planner invent Direct as an undeclared default policy.
-        guard !scenario.defaultLineID.isEmpty
-                || !scenario.defaultSubscriptionID.isEmpty else {
-            return false
-        }
-        // 必须有效的 VPN 凭据（如果场景用到 VPN）
-        for binding in scenario.bindings {
-            if let line = profile.lines.first(where: { $0.id == binding.lineID }),
-               line.type == "vpn",
-               (line.vpnServer.isEmpty || line.vpnUsername.isEmpty || line.vpnPassword.isEmpty) {
-                return false
+    private func connectionBlocker(for scenario: Scenario, in candidate: Profile? = nil) -> ConnectionConfigurationBlocker? {
+        ConnectionConfigurationBlocker.evaluate(scenario, in: candidate ?? profile)
+    }
+
+    /// 最近一次被配置缺口拦下的场景。缺口本身每次从当前配置重新判定：
+    /// 补全配置后提示自然消失，不需要额外清理。
+    @Published private var blockedConnectionScenarioID: String?
+
+    var connectionConfigurationBlocker: ConnectionConfigurationBlocker? {
+        guard let id = blockedConnectionScenarioID,
+              let scenario = profile.scenarios.first(where: { $0.id == id }) else { return nil }
+        return connectionBlocker(for: scenario)
+    }
+
+    /// 连接入口被配置缺口拦下时必须留下可见原因，不能静默返回。
+    private func noteConnectionBlocked(_ blocker: ConnectionConfigurationBlocker) {
+        appLog("connection blocked: Scenario \(blocker.scenarioID) configuration is incomplete")
+        blockedConnectionScenarioID = blocker.scenarioID
+    }
+
+    /// 打开设置并定位到需要补全的对象。
+    func revealConnectionBlocker(_ blocker: ConnectionConfigurationBlocker) {
+        if let lineID = blocker.lineID {
+            if let record = profileLibrary.profiles.first(where: { record in
+                record.profile.lines.contains(where: { $0.id == lineID })
+            }), record.id != profileLibrary.editingProfileID {
+                selectEditingProfile(record.id)
             }
+            editorPosition.tab = 0
+            editorPosition.expandedLineIDs.insert(lineID)
+            editorPosition.revealLine(lineID)
+        } else {
+            editorPosition.tab = 2
+            editorPosition.expandedScenarioID = blocker.scenarioID
         }
-        if let line = profile.lines.first(where: { $0.id == scenario.defaultLineID }),
-           line.type == "vpn",
-           (line.vpnServer.isEmpty || line.vpnUsername.isEmpty || line.vpnPassword.isEmpty) {
-            return false
-        }
-        return true
     }
 
     var statusText: String {
@@ -535,6 +575,9 @@ final class AppState: ObservableObject {
         engine.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &engineSubs)
+        localSOCKSShare.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &engineSubs)
         engine.underlayChangeHandler = {
             [weak self] fingerprint, connectivityRestored in
             self?.handleUnderlayChange(
@@ -596,6 +639,13 @@ final class AppState: ObservableObject {
                         report: report
                     )
                     self.synchronizeLineLatencies()
+                    let committed = status == "connected"
+                        && report?.state == .committed
+                        && report?.systemTakeoverRemoved == false
+                    self.localSOCKSShare.connectionChanged(
+                        transactionID: committed ? report?.transactionID : nil,
+                        ingress: committed ? report?.ingress : nil
+                    )
                     self.synchronizeAppliedConfiguration(
                         status: status,
                         report: report
@@ -625,9 +675,7 @@ final class AppState: ObservableObject {
             .autoconnect().sink { [weak self] _ in self?.refreshDueProfiles() }
         updateRelaunchDecision =
             AppUpdateRelaunchIntentStore.loadDecision(
-                currentVersion: Bundle.main.object(
-                    forInfoDictionaryKey: "CFBundleShortVersionString"
-                ) as? String ?? "0",
+                bundleInfo: Bundle.main.infoDictionary ?? [:],
                 activeScenarioID: profile.activeScenarioID
             )
         // 启动时只读取授权状态。位置授权弹窗必须由安装窗口或设置页中
@@ -932,6 +980,9 @@ final class AppState: ObservableObject {
         guard installation.isReady else { return }
         guard engine.status == "disconnected" else { return }
         guard canConnect else {
+            if let activeScenario, let blocker = connectionBlocker(for: activeScenario) {
+                noteConnectionBlocked(blocker)
+            }
             launchAutoConnectPending = false
             AppUpdateRelaunchIntentStore.clear()
             updateRelaunchDecision = nil
@@ -1095,6 +1146,17 @@ final class AppState: ObservableObject {
         if wakeReconnectTask != nil
             || wakeReconnectPhase == .startingConnection {
             appLog("wake signal \(trigger): reconcile already in progress")
+            return
+        }
+        if engine.isAutomaticRecoveryParked,
+           engine.parkedRecoveryScenarioID == connectionDesired.scenarioID {
+            // Parked recovery owns the disconnected runtime. A wake keeps its
+            // one attempt there (upgraded to a full budget only if the
+            // settled network changed) instead of starting a manual-style
+            // connection that would immediately "exhaust" again.
+            if engine.resumeParkedRecoveryAfterWake() {
+                appLog("wake signal \(trigger): parked recovery attempt")
+            }
             return
         }
 
@@ -1355,7 +1417,12 @@ final class AppState: ObservableObject {
             installation.present()
             return
         }
+        if let activeScenario, let blocker = connectionBlocker(for: activeScenario) {
+            noteConnectionBlocked(blocker)
+            return
+        }
         guard canConnect else { return }
+        blockedConnectionScenarioID = nil
         _ = connectionAttempts.begin()
         clearLineObservations()
         // 这次 save 本身就是在下发前落盘，不该把自己标成"未下发"
@@ -1386,6 +1453,7 @@ final class AppState: ObservableObject {
         // 用户明确断开必须压过尚未消费的冷启动自动连接意图。
         connectionDesired.userRequestedDisconnection()
         launchAutoConnectPending = false
+        blockedConnectionScenarioID = nil
         connectionAttempts.cancel()
         cancelWakeReconnectTask()
         cancelScenarioSwitch()
@@ -1400,6 +1468,11 @@ final class AppState: ObservableObject {
     func reconnect() {
         ssidScenarioSelection.noteManualSelection()
         guard let activeScenario else { return }
+        // 改变连接方式会改变系统接管，不能用保留旧连接的 Switch 完成。
+        if localSOCKSShare.ingressRequiresReconnect {
+            connect()
+            return
+        }
         cancelNetworkEpochQuietWindow()
         _ = enqueueScenarioSwitch(
             to: activeScenario.id,
@@ -1455,7 +1528,11 @@ final class AppState: ObservableObject {
         guard let scenario = targetProfile.scenarios.first(where: { $0.id == id }) else {
             return false
         }
-        guard hasRequiredCredentials(for: scenario, in: targetProfile) else { return false }
+        if let blocker = connectionBlocker(for: scenario, in: targetProfile) {
+            noteConnectionBlocked(blocker)
+            return false
+        }
+        blockedConnectionScenarioID = nil
 
         if let inFlight = scenarioSwitchInFlight,
            inFlight.targetScenarioID == id,
@@ -1680,6 +1757,24 @@ final class AppState: ObservableObject {
                 }
             }
         case let .failure(error):
+            if !cancellationWasRequested,
+               scenarioSwitchGeneration == generation,
+               ScenarioSwitchFailureCode.requiresFullReconnect(
+                   (error as? ProviderScenarioSwitchRejectedError)?.code
+               ) {
+                if let automaticIntent = inFlight.automaticIntent {
+                    finishAutomaticScenarioSwitchIntent(
+                        automaticIntent,
+                        outcome: .succeeded
+                    )
+                }
+                reconnectFully(
+                    to: targetScenarioID,
+                    profileID: inFlight.targetProfileID,
+                    reason: (error as? ProviderScenarioSwitchRejectedError)?.code ?? ""
+                )
+                return
+            }
             // The Provider contract guarantees that a failed/aborted staged
             // switch leaves the source transaction committed. Do not persist
             // the target Scenario or replace the source report.
@@ -1726,6 +1821,10 @@ final class AppState: ObservableObject {
                     automaticIntent,
                     outcome: .terminalFailure
                 )
+                escalateStaleCommittedGenerationIfNeeded(
+                    after: automaticIntent,
+                    committedTransactionID: inFlight.sourceTransactionID
+                )
             } else if let automaticIntent = inFlight.automaticIntent {
                 finishAutomaticScenarioSwitchIntent(
                     automaticIntent,
@@ -1746,6 +1845,69 @@ final class AppState: ObservableObject {
             return
         }
         driveScenarioSwitchIfPossible()
+    }
+
+    /// 无法保留旧连接的切换：放弃 Switch，断开旧连接后完整连接目标场景。
+    /// 中间会短暂断网，这是用户（或其 Wi-Fi 规则）选择目标场景的代价。
+    private func reconnectFully(
+        to targetScenarioID: String,
+        profileID: String,
+        reason: String
+    ) {
+        scenarioSwitchTargetID = nil
+        scenarioSwitchTargetProfileID = nil
+        scenarioSwitchRequiresUnderlayRefresh = false
+        engine.lastError = nil
+        profileLibrary.activeProfileID = profileID
+        profile = profileLibrary.runtimeRecord.profile
+        guard persistActiveScenario(targetScenarioID) else { return }
+        appLog("Scenario switch to \(targetScenarioID) needs a full reconnect: \(reason)")
+        connect()
+    }
+
+    /// An automatic network epoch's Switch finally failed, so the committed
+    /// generation keeps running on its old Underlay. When that Underlay's
+    /// default interface is gone or no longer carries the default path, the
+    /// generation cannot be healthy: roll it back with a full automatic
+    /// recovery toward the epoch's Scenario, which may itself end parked.
+    /// While the old interface is still the default nothing escalates.
+    private func escalateStaleCommittedGenerationIfNeeded(
+        after intent: NetworkEpochSwitchCoordinator.Intent,
+        committedTransactionID: String
+    ) {
+        let targetScenarioID = intent.desiredScenarioID
+        engine.committedDefaultInterfaceIsStale(
+            expectedUnderlayFingerprint: intent.underlayFingerprint
+        ) { [weak self] stale in
+            guard let self, stale else { return }
+            guard
+                self.engine.status == "connected",
+                self.engine.connectionReport?.transactionID
+                    == committedTransactionID,
+                self.scenarioSwitchTargetID == nil,
+                self.scenarioSwitchInFlight == nil,
+                !self.networkEpochSwitchCoordinator.hasPendingIntent,
+                !self.networkEpochPowerGate.defersNetworkWork,
+                self.automaticScenarioChangeKeepsConnection,
+                self.profile.scenarios.contains(where: {
+                    $0.id == targetScenarioID
+                })
+            else {
+                return
+            }
+            if targetScenarioID != self.profile.activeScenarioID,
+               !self.persistActiveScenario(targetScenarioID) {
+                return
+            }
+            appLog(
+                "Network epoch \(intent.epoch) Switch failed and the "
+                    + "committed generation's default interface no longer "
+                    + "carries the default path; "
+                    + "escalating to full automatic recovery Scenario "
+                    + targetScenarioID
+            )
+            self.connectAutomatically(expectedScenarioID: targetScenarioID)
+        }
     }
 
     private func scheduleAutomaticScenarioSwitchRetry(
@@ -1961,9 +2123,11 @@ final class AppState: ObservableObject {
 
     private func handleWiFiSSIDUpdate(
         ssid: String?,
-        accessState: WiFiSSIDAccessState
+        accessState: WiFiSSIDAccessState,
+        link: WiFiLinkState
     ) {
         currentSSID = ssid
+        currentWiFiLink = link
         wifiSSIDAccessState = accessState
         if initialSSIDAccessCheck.shouldPresent(
             accessState: accessState, requiresSSIDAccess: requiresSSIDAccess
@@ -2018,13 +2182,17 @@ final class AppState: ObservableObject {
             ?? connectionDesired.scenarioID
             ?? engine.connectionReport?.scenario.id
             ?? profile.activeScenarioID
-        let matchedScenarioID = ssidScenarioSelection.resolve(
+        // Behind the sleep gate: a Wi-Fi drop during sleep is a power
+        // lifecycle boundary, not the user leaving that Wi-Fi.
+        let matchedScenarioID = ssidScenarioSelection.observe(
             ssid: currentSSID,
+            link: currentWiFiLink,
             matchedScenarioID: rawMatch,
             forceMatching: forceMatching
         )
         recordSSIDSelectionReason(
             ssid: currentSSID,
+            link: currentWiFiLink,
             rawMatch: rawMatch,
             allowedMatch: matchedScenarioID
         )
@@ -2076,7 +2244,11 @@ final class AppState: ObservableObject {
             networkEpochSwitchCoordinator.observeUnderlayChange(
                 currentDesiredScenarioID: desiredScenarioID,
                 underlayFingerprint: underlayFingerprint,
-                forceNewEpoch: forceNewEpoch
+                forceNewEpoch: forceNewEpoch,
+                // The host monitor forces a new epoch only for a real
+                // unsatisfied -> satisfied edge (or a wake re-sample whose
+                // snapshot is not the committed / parked one).
+                connectivityRestored: forceNewEpoch
             ) else {
             return
         }
@@ -2156,6 +2328,7 @@ final class AppState: ObservableObject {
                     .sampleCurrentForNetworkEpoch() {
                     ssidIsStable = self.currentSSID == wifi.ssid
                     self.currentSSID = wifi.ssid
+                    self.currentWiFiLink = wifi.link
                     self.wifiSSIDAccessState = wifi.accessState
                     let rawMatch = wifi.ssid.flatMap {
                         self.profile.scenario(matchingSSID: $0)?.id
@@ -2170,12 +2343,14 @@ final class AppState: ObservableObject {
                         ?? self.connectionDesired.scenarioID
                         ?? self.engine.connectionReport?.scenario.id
                         ?? self.profile.activeScenarioID
-                    let matchedScenarioID = self.ssidScenarioSelection.resolve(
+                    let matchedScenarioID = self.ssidScenarioSelection.observe(
                         ssid: wifi.ssid,
+                        link: wifi.link,
                         matchedScenarioID: rawMatch
                     )
                     self.recordSSIDSelectionReason(
                         ssid: wifi.ssid,
+                        link: wifi.link,
                         rawMatch: rawMatch,
                         allowedMatch: matchedScenarioID
                     )
@@ -2243,7 +2418,8 @@ final class AppState: ObservableObject {
                 profileJSON: buildProfileJSON(
                     activeScenarioID: intent.desiredScenarioID
                 ),
-                underlayFingerprint: intent.underlayFingerprint
+                underlayFingerprint: intent.underlayFingerprint,
+                scenarioID: intent.desiredScenarioID
             )
             appLog(
                 "Network epoch \(intent.epoch) prepared automatic recovery Scenario "
@@ -2274,7 +2450,8 @@ final class AppState: ObservableObject {
             runtimeStatus: engine.status,
             hasPendingScenarioSwitch:
                 scenarioSwitchTargetID != nil
-                    || scenarioSwitchInFlight != nil
+                    || scenarioSwitchInFlight != nil,
+            automaticRecoveryParked: engine.isAutomaticRecoveryParked
         )
         switch action {
         case .none:
@@ -2283,6 +2460,8 @@ final class AppState: ObservableObject {
                 outcome: .succeeded
             )
             return
+        case .resumeParkedRecovery:
+            resumeParkedRecovery(for: intent)
         case let .switchScenario(requiresUnderlayRefresh):
             appLog(
                 "Network epoch \(intent.epoch) selected Scenario "
@@ -2317,13 +2496,65 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// A settled epoch while full recovery is parked. An SSID that selected
+    /// another Scenario becomes the recovery target and keeps the automatic
+    /// intent; the manager's ledger decides whether the epoch earns a new
+    /// budget. This is never a manual `connect()`, so failures stay bounded
+    /// automatic attempts.
+    private func resumeParkedRecovery(
+        for intent: NetworkEpochSwitchCoordinator.Intent
+    ) {
+        let targetScenarioID = intent.desiredScenarioID
+        if targetScenarioID != profile.activeScenarioID,
+           !persistActiveScenario(targetScenarioID) {
+            _ = networkEpochSwitchCoordinator.complete(
+                intent,
+                outcome: .terminalFailure
+            )
+            return
+        }
+        _ = networkEpochSwitchCoordinator.complete(
+            intent,
+            outcome: .succeeded
+        )
+        guard connectionDesired.automaticConnectionRequested(
+            scenarioID: targetScenarioID
+        ) else {
+            return
+        }
+        appLog(
+            "Network epoch \(intent.epoch) offered to parked recovery "
+                + "Scenario " + targetScenarioID
+                + " reason=" + networkEpochSSIDSelectionReason
+                + " underlay-changed=\(intent.underlayChanged)"
+                + " connectivity-restored=\(intent.connectivityRestored)"
+        )
+        engine.resumeParkedRecovery(
+            scenarioID: targetScenarioID,
+            underlayFingerprint: intent.underlayFingerprint,
+            connectivityRestored: intent.connectivityRestored
+        )
+    }
+
+    /// Ends a parked recovery whose target Scenario no longer exists.
+    private func endParkedRecoveryIfTargetScenarioRemoved() {
+        guard let scenarioID = engine.parkedRecoveryScenarioID,
+              !profile.scenarios.contains(where: { $0.id == scenarioID })
+        else {
+            return
+        }
+        engine.endParkedRecovery(code: "scenario-removed")
+    }
+
     private func recordSSIDSelectionReason(
         ssid: String?,
+        link: WiFiLinkState,
         rawMatch: String?,
         allowedMatch: String?
     ) {
         if ssid == nil {
-            networkEpochSSIDSelectionReason = "ssid-unavailable"
+            networkEpochSSIDSelectionReason = link == .disconnected
+                ? "wifi-disconnected" : "ssid-unavailable"
         } else if allowedMatch != nil {
             networkEpochSSIDSelectionReason = "ssid-match"
         } else if rawMatch != nil {
@@ -2472,6 +2703,7 @@ final class AppState: ObservableObject {
             return false
         }
         profile.activeScenarioID = id
+        if blockedConnectionScenarioID != id { blockedConnectionScenarioID = nil }
         save()
         return profilePersistenceError == nil
     }
@@ -2561,6 +2793,7 @@ final class AppState: ObservableObject {
             status: engine.status,
             report: engine.connectionReport
         )
+        endParkedRecoveryIfTargetScenarioRemoved()
     }
 
     /// Visual order shares the encrypted library's atomic writer.
@@ -2734,51 +2967,26 @@ final class AppState: ObservableObject {
 
     // MARK: - Scenario Management
 
-    func createScenario(from template: ScenarioTemplate, named name: String) {
+    /// 新建空白场景并返回其 ID。空白场景只创建领域对象，不替用户作任何流量裁决；
+    /// 默认 Line、RuleSet binding 与 SSID 都由用户在展开的卡片中显式配置。
+    @discardableResult
+    func createBlankScenario() -> String {
         let direct = editingProfile.lines.first(where: { $0.type == "direct" })?.id ?? "direct"
-        let vpn = editingProfile.lines.first(where: { $0.type == "vpn" })?.id ?? direct
-        let ss = editingProfile.lines.first(where: { $0.type != "direct" && $0.type != "vpn" })?.id ?? direct
-
-        let manualRules = editingProfile.ruleSets
-            .filter { $0.type == "manual" && $0.enabled }
-            .map { $0.id }
-        let remoteRuleSet = editingProfile.ruleSets
-            .first(where: { $0.type == "url" && $0.enabled })?.id ?? ""
-
-        var s: Scenario
-        switch template {
-        case .overseas:
-            s = Profile.templateOverseas(
-                ruleSetIDs: manualRules,
-                vpnLineID: vpn,
-                directLineID: direct
-            )
-        case .domestic:
-            s = Profile.templateDomestic(
-                ruleSetIDs: manualRules,
-                remoteRuleSetID: remoteRuleSet,
-                vpnLineID: vpn,
-                directLineID: direct
-            )
-        case .domesticSS:
-            s = Profile.templateDomesticSS(
-                ruleSetIDs: manualRules,
-                remoteRuleSetID: remoteRuleSet,
-                vpnLineID: vpn,
-                ssLineID: ss,
-                directLineID: direct
-            )
-        case .blank:
-            // 空白模板只创建领域对象，不替用户作任何流量裁决。
-            // 默认 Line、RuleSet binding 与 SSID 都必须由用户显式配置。
-            s = Scenario(id: UUID().uuidString, name: name, defaultLineID: direct)
+        let baseName = tr("新场景", "New Scenario")
+        let existingNames = Set(editingProfile.scenarios.map(\.name))
+        var name = baseName
+        var suffix = 2
+        while existingNames.contains(name) {
+            name = "\(baseName) \(suffix)"
+            suffix += 1
         }
-        s.name = name
+        let s = Scenario(id: UUID().uuidString, name: name, defaultLineID: direct)
         editingProfile.scenarios.append(s)
         if editingProfile.activeScenarioID.isEmpty {
             editingProfile.activeScenarioID = s.id
         }
         saveEditingProfile()
+        return s.id
     }
 
     func deleteScenario(id: String) {
@@ -2829,17 +3037,4 @@ private struct ScenarioSwitchAttempt {
     let sourceScenarioID: String
     let requiresUnderlayRefresh: Bool
     let automaticIntent: NetworkEpochSwitchCoordinator.Intent?
-}
-
-enum ScenarioTemplate: String, CaseIterable {
-    case overseas, domestic, domesticSS, blank
-
-    var displayName: String {
-        switch self {
-        case .overseas: return "海外"
-        case .domestic: return "国内"
-        case .domesticSS: return "国内+SS"
-        case .blank: return "空白"
-        }
-    }
 }

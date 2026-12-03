@@ -461,39 +461,44 @@ struct LinesTab: View {
             }
             Divider()
             AddBar {
-                Menu {
-                    if groupsOnly {
-                    lineTypeButton("新建线路组", type: "urltest", icon: "square.stack.3d.up")
-                    } else {
-                    lineTypeButton("VPN", type: "vpn", icon: "lock.shield")
-                    lineTypeButton(
-                        "Trojan",
-                        type: "trojan",
-                        icon: "shield.lefthalf.filled"
-                    )
-                    lineTypeButton(
-                        "Shadowsocks",
-                        type: "shadowsocks",
-                        icon: "eye.slash"
-                    )
-                    lineTypeButton(
-                        "VMess",
-                        type: "vmess",
-                        icon: "point.3.connected.trianglepath.dotted"
-                    )
-                    lineTypeButton(
-                        "AnyTLS",
-                        type: "anytls",
-                        icon: "lock.square"
-                    )
-                    lineTypeButton(
-                        "Tailscale",
-                        type: "tailscale",
-                        icon: "circle.grid.3x3.fill"
-                    )
+                if groupsOnly {
+                    lineTypeButton(state.tr("添加线路组", "Add Line Group"), type: "urltest", icon: "plus")
+                } else {
+                    Menu {
+                        lineTypeButton("AnyConnect", type: "vpn", icon: "lock.shield")
+                        lineTypeButton(
+                            "Trojan",
+                            type: "trojan",
+                            icon: "shield.lefthalf.filled"
+                        )
+                        lineTypeButton(
+                            "Shadowsocks",
+                            type: "shadowsocks",
+                            icon: "eye.slash"
+                        )
+                        lineTypeButton(
+                            "VMess",
+                            type: "vmess",
+                            icon: "point.3.connected.trianglepath.dotted"
+                        )
+                        lineTypeButton(
+                            "AnyTLS",
+                            type: "anytls",
+                            icon: "lock.square"
+                        )
+                        lineTypeButton(
+                            "Tailscale",
+                            type: "tailscale",
+                            icon: "circle.grid.3x3.fill"
+                        )
+                    } label: {
+                        HStack(spacing: 6) {
+                            Label(state.tr("添加线路", "Add Line"), systemImage: "plus")
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8, weight: .semibold))
+                                .accessibilityHidden(true)
+                        }
                     }
-                } label: {
-                    Label(groupsOnly ? state.tr("添加线路组", "Add Line Group") : state.tr("添加线路", "Add Line"), systemImage: "plus")
                 }
             }
         }
@@ -515,7 +520,7 @@ struct LinesTab: View {
         let id = type + "-" + String(UUID().uuidString.prefix(6))
         let name: String
         switch type {
-        case "vpn": name = "VPN"
+        case "vpn": name = "AnyConnect"
         case "trojan": name = "Trojan 节点"
         case "shadowsocks": name = "SS 节点"
         case "vmess": name = "VMess 节点"
@@ -748,6 +753,8 @@ struct LineRow: View {
     }
 
     private var sourceOwned: Bool { state.editingRecord.baseline?.lines.contains(where: { $0.id == line.id }) == true }
+    /// 预置配置的线路由来源维护，但账号密码由用户填写。
+    private var credentialsReadOnly: Bool { sourceOwned && !state.editingRecord.lineCredentialsBelongToUser }
     private var isLocked: Bool { line.type == "direct" }
     private var tailscaleStatus: TailscaleRuntimeStatus? {
         state.tailscaleConfigurationStatus(for: line.id)
@@ -794,7 +801,8 @@ struct LineRow: View {
                 Spacer()
                 LineLatencyView(store: state.lineLatencies, line: line, profileID: ProfileLibrary.configurationID)
                 Text(typeLabel).font(.caption).foregroundStyle(.secondary)
-                Text(sourceOwned ? "订阅" : "自建").font(.caption).foregroundStyle(.secondary)
+                Text(sourceOwned ? (state.editingRecord.lineCredentialsBelongToUser ? "预置" : "订阅") : "自建")
+                    .font(.caption).foregroundStyle(.secondary)
                 Button { state.copyEditingLine(line.id) } label: { Image(systemName: "doc.on.doc") }
                     .buttonStyle(.plain).help(state.tr("复制为自建副本", "Duplicate as Local Line"))
             },
@@ -879,7 +887,7 @@ struct LineRow: View {
         switch line.type {
         case "vpn":
             field("服务器", $line.vpnServer, placeholder: "vpn.example.com:8443")
-            field("用户名", $line.vpnUsername)
+            field("用户名", $line.vpnUsername, credential: true)
             secureField("密码", $line.vpnPassword)
             insecureToggle
         case "trojan":
@@ -1493,10 +1501,11 @@ struct LineRow: View {
         state.saveEditingProfile()
     }
 
-    private func field(_ label: String, _ binding: SwiftUI.Binding<String>, placeholder: String = "") -> some View {
-        HStack {
+    private func field(_ label: String, _ binding: SwiftUI.Binding<String>, placeholder: String = "", credential: Bool = false) -> some View {
+        let readOnly = credential ? credentialsReadOnly : sourceOwned
+        return HStack {
             Text(label).font(.caption).foregroundStyle(.secondary).frame(width: 60, alignment: .leading)
-            SettingsDraftInput(binding, readOnlyText: sourceOwned ? String(describing: binding.wrappedValue) : nil, onCommit: markLineChanged) { ASCIITextField(placeholder: placeholder, text: $0) }
+            SettingsDraftInput(binding, readOnlyText: readOnly ? String(describing: binding.wrappedValue) : nil, onCommit: markLineChanged) { ASCIITextField(placeholder: placeholder, text: $0) }
                 .textFieldStyle(.roundedBorder)
                 .font(.caption)
         }
@@ -1505,7 +1514,8 @@ struct LineRow: View {
     private func secureField(_ label: String, _ binding: SwiftUI.Binding<String>) -> some View {
         HStack {
             Text(label).font(.caption).foregroundStyle(.secondary).frame(width: 60, alignment: .leading)
-            if sourceOwned {
+            // 密码类字段都是用户凭据。
+            if credentialsReadOnly {
                 SettingsReadOnlySecret(text: binding.wrappedValue)
             } else {
                 SettingsDraftInput(binding, onCommit: markLineChanged) { ASCIISecureField(placeholder: "", text: $0) }
@@ -2081,66 +2091,70 @@ private enum ApplicationRulePicker {
 
 struct ScenariosTab: View {
     @EnvironmentObject var state: AppState
-    @State private var showTemplate = false
-    @State private var newName = ""
     private var expandedID: String? {
         get { state.editorPosition.expandedScenarioID }
         nonmutating set { state.editorPosition.expandedScenarioID = newValue }
     }
     @State private var draggedItem: SettingsReorderItem?
+    @State private var createdScenarioID: String?
 
     var body: some View {
         VStack(spacing: 0) {
-            ScrollView {
-                // Scenario cards change height when expanded. Keep their
-                // layout deterministic instead of estimating offscreen card
-                // heights and feeding those estimates back into visibility.
-                VStack(spacing: 8) {
-                    ForEach($state.editingProfile.scenarios) { $scenario in
-                        let scenarioID = scenario.id
-                        ScenarioRow(
-                            scenario: $scenario,
-                            isActive: state.editingActiveProfile && scenarioID == state.engine.connectionReport?.scenario.id && state.isConnected,
-                            isExpanded: expandedID == scenarioID,
-                            onToggle: {
-                                expandedID = expandedID == scenarioID
-                                    ? nil
-                                    : scenarioID
-                            },
-                            // 和主 popover 的 Picker、DebugServer 的 select-scenario
-                            // 走同一个 intent，门禁与 dirty 置位只有一处实现
-                            onActivate: { state.copyEditingScenario(scenarioID) },
-                            onDelete: {
-                                if expandedID == scenarioID {
-                                    expandedID = nil
+            ScrollViewReader { proxy in
+                ScrollView {
+                    // Scenario cards change height when expanded. Keep their
+                    // layout deterministic instead of estimating offscreen card
+                    // heights and feeding those estimates back into visibility.
+                    VStack(spacing: 8) {
+                        ForEach($state.editingProfile.scenarios) { $scenario in
+                            let scenarioID = scenario.id
+                            ScenarioRow(
+                                scenario: $scenario,
+                                isActive: state.editingActiveProfile && scenarioID == state.engine.connectionReport?.scenario.id && state.isConnected,
+                                isExpanded: expandedID == scenarioID,
+                                onToggle: {
+                                    expandedID = expandedID == scenarioID
+                                        ? nil
+                                        : scenarioID
+                                },
+                                // 和主 popover 的 Picker、DebugServer 的 select-scenario
+                                // 走同一个 intent，门禁与 dirty 置位只有一处实现
+                                onActivate: { state.copyEditingScenario(scenarioID) },
+                                onDelete: {
+                                    if expandedID == scenarioID {
+                                        expandedID = nil
+                                    }
+                                    state.deleteScenario(id: scenarioID)
                                 }
-                                state.deleteScenario(id: scenarioID)
+                            )
+                            .settingsReorderable(
+                                SettingsReorderItem(
+                                    kind: "scenario",
+                                    id: scenarioID
+                                ),
+                                draggedItem: $draggedItem,
+                                allowsDragging: expandedID != scenarioID
+                            ) { item, targetID in
+                                moveScenario(item, to: targetID)
                             }
-                        )
-                        .settingsReorderable(
-                            SettingsReorderItem(
-                                kind: "scenario",
-                                id: scenarioID
-                            ),
-                            draggedItem: $draggedItem,
-                            allowsDragging: expandedID != scenarioID
-                        ) { item, targetID in
-                            moveScenario(item, to: targetID)
                         }
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .settingsReorderDropArea(draggedItem: $draggedItem)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-                .settingsReorderDropArea(draggedItem: $draggedItem)
+                .onChange(of: createdScenarioID) { _, id in
+                    guard let id else { return }
+                    withAnimation { proxy.scrollTo(id, anchor: .bottom) }
+                    createdScenarioID = nil
+                }
             }
             Divider()
             AddBar {
-                Menu {
-                    ForEach(ScenarioTemplate.allCases, id: \.self) { t in
-                        Button(t.displayName) {
-                            state.createScenario(from: t, named: t.displayName)
-                        }
-                    }
+                Button {
+                    let id = state.createBlankScenario()
+                    expandedID = id
+                    createdScenarioID = id
                 } label: {
                     Label(state.tr("添加场景", "Add Scenario"), systemImage: "plus")
                 }
@@ -2369,8 +2383,8 @@ struct ScenarioRow: View {
                                 .foregroundStyle(XDialPalette.danger)
                         } else if state.wifiSSIDAccessState == .denied {
                             Text(state.tr(
-                                "需要在系统设置中允许 XDial 访问位置，macOS 才会提供 SSID。",
-                                "Allow XDial location access in System Settings so macOS can provide the SSID."
+                                "需要在系统设置中允许 \(XDialBuildIdentity.applicationDisplayName) 访问位置，macOS 才会提供 SSID。",
+                                "Allow \(XDialBuildIdentity.applicationDisplayName) location access in System Settings so macOS can provide the SSID."
                             ))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -2889,7 +2903,7 @@ private func lineBriefInfo(_ line: Line, state: AppState, net: NetworkInfo) -> S
 private func lineTypeLabel(_ line: Line) -> String {
     switch line.type {
     case "direct": return "直连"
-    case "vpn": return "VPN"
+    case "vpn": return "AnyConnect"
     case "trojan": return "Trojan"
     case "shadowsocks": return "SS"
     case "vmess": return "VMess"
@@ -2941,6 +2955,8 @@ private struct NativeLinesView: View {
             }, deleteLine: { id in
                 guard let line = state.configurationCatalog.line(id), !owned.contains(id) else { return }
                 delete(line)
-            }, copyLine: state.copyEditingLine)
+            }, copyLine: state.copyEditingLine,
+            revealRequest: state.editorPosition.lineRevealRequest,
+            revealHandled: state.editorPosition.finishLineReveal)
     }
 }

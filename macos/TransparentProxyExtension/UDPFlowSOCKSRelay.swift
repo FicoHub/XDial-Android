@@ -5,6 +5,10 @@ import OSLog
 
 /// Relays one `NEAppProxyUDPFlow` over SOCKS5 UDP ASSOCIATE.
 ///
+/// The association lives entirely on its relay socket connection: after the
+/// entry answers UDP ASSOCIATE, each frame on that connection is one SOCKS5 UDP
+/// datagram. Nothing binds a UDP port for it on either side.
+///
 /// The flow and the association have different lifetimes. A SOCKS association
 /// belongs to one engine generation and dies with it; the flow belongs to an
 /// application socket that macOS will never hand us again. The supervisor
@@ -15,7 +19,7 @@ import OSLog
 enum UDPFlowSOCKSRelay {
     /// One association attempt against the registry's current generation.
     struct AssociationTicket: @unchecked Sendable {
-        let socksPort: UInt16
+        let relaySocketPath: String
         let credentials: SOCKSCredentials?
         let generation: String
         /// Registers the association handle with the relay registry.
@@ -24,13 +28,13 @@ enum UDPFlowSOCKSRelay {
         let finish: () -> Void
 
         init(
-            socksPort: UInt16,
+            relaySocketPath: String,
             credentials: SOCKSCredentials?,
             generation: String,
             attach: @escaping (ProviderRelayHandle) -> Bool,
             finish: @escaping () -> Void
         ) {
-            self.socksPort = socksPort
+            self.relaySocketPath = relaySocketPath
             self.credentials = credentials
             self.generation = generation
             self.attach = attach
@@ -38,7 +42,7 @@ enum UDPFlowSOCKSRelay {
         }
     }
 
-    private enum RelayError: Error {
+    enum RelayError: Error {
         case invalidEndpoint
         case socksUnavailable
         case socksProtocol(String)
@@ -162,7 +166,7 @@ enum UDPFlowSOCKSRelay {
                     guard let association = try await channel.waitForCurrent()
                     else { return }
                     try Task.checkCancellation()
-                    guard let datagramConnection = association.datagramConnection
+                    guard let datagramStream = association.datagramStream
                     else {
                         channel.release(association)
                         continue
@@ -181,7 +185,7 @@ enum UDPFlowSOCKSRelay {
                         continue
                     }
                     do {
-                        try await send(packet, to: datagramConnection)
+                        try await datagramStream.sendDatagram(packet)
                     } catch {
                         // An upstream send failure invalidates the association,
                         // not the flow. Retire it and let the supervisor
@@ -283,8 +287,8 @@ enum UDPFlowSOCKSRelay {
 
     /// Runs one association to completion and reports why it ended.
     ///
-    /// The handle registered here owns only the association's loopback
-    /// connections: registry cancellation tears those down promptly — keeping
+    /// The handle registered here owns only the association's relay socket
+    /// connection: registry cancellation tears that down promptly — keeping
     /// the bounded handoff drain honest — and never touches the flow.
     private static func runAssociation(
         channel: UDPFlowChannel,
@@ -292,22 +296,8 @@ enum UDPFlowSOCKSRelay {
         traffic: ProviderTrafficLedger,
         logger: Logger
     ) async -> AssociationOutcome {
-        guard
-            let socksPort = Network.NWEndpoint.Port(
-                rawValue: ticket.socksPort
-            )
-        else {
-            ticket.finish()
-            return .associationEnded(
-                stage: "control-connect",
-                error: RelayError.invalidEndpoint,
-                duration: 0
-            )
-        }
-        let control = NWConnection(
-            host: .ipv4(IPv4Address.loopback),
-            port: socksPort,
-            using: .tcp
+        let control = RelayStreamConnection(
+            socketPath: ticket.relaySocketPath
         )
         let association = UDPAssociation(
             control: control,
@@ -365,7 +355,7 @@ enum UDPFlowSOCKSRelay {
     private static func establish(
         channel: UDPFlowChannel,
         association: UDPAssociation,
-        control: NWConnection,
+        control: RelayStreamConnection,
         ticket: AssociationTicket,
         shutdown: RelayTaskShutdown,
         traffic: ProviderTrafficLedger,
@@ -374,52 +364,44 @@ enum UDPFlowSOCKSRelay {
         var stage = "control-connect"
         var healthClock = RelayAssociationHealthClock()
         do {
-            try await start(control)
+            try await control.start()
             stage = "udp-associate"
-            let boundInterface: String?
-            if channel.flow.isBound {
-                guard
-                    let interfaceName = channel.flow.interface?.name,
-                    !interfaceName.isEmpty
-                else {
-                    throw RelayError.invalidEndpoint
-                }
-                boundInterface = interfaceName
-            } else {
-                boundInterface = nil
+            let systemInterface = FlowSystemInterface(
+                isBound: channel.flow.isBound,
+                interfaceName: channel.flow.interface?.name
+            )
+            if systemInterface == .invalid {
+                throw RelayError.invalidEndpoint
             }
-            let relayEndpoint = try await associateUDP(
+            let socket = localSocket(of: channel.flow)
+            try await associateUDP(
                 control,
                 credentials: ticket.credentials,
-                boundInterface: boundInterface
+                boundInterface: systemInterface.name,
+                sourcePort: socket?.port,
+                sourceAddress: socket?.host
             )
-            stage = "relay-connect"
-            let datagramConnection = NWConnection(
-                to: relayEndpoint,
-                using: .udp
-            )
-            association.install(datagram: datagramConnection)
-            try await start(datagramConnection)
+            association.markAssociated()
             guard channel.adopt(association) else {
                 throw RelayError.flowClosed
             }
             healthClock.markReady()
             logger.debug(
-                "udp-relay-started trial=\(ticket.generation, privacy: .public) endpoint=\(String(describing: relayEndpoint), privacy: .public)"
+                "udp-relay-started trial=\(ticket.generation, privacy: .public) source-port=\(socket.map { String($0.port) } ?? "none", privacy: .public)"
             )
             stage = "relay"
+            // The downlink reads the control connection itself, so the end of
+            // that connection ends the association without a separate watcher.
             try await RelayTaskGroup.run(
                 operations: [
                     {
                         try await downlink(
                             channel: channel,
                             association: association,
+                            control: control,
                             traffic: traffic,
                             logger: logger
                         )
-                    },
-                    {
-                        try await monitorControl(control)
                     },
                 ],
                 shutdown: shutdown
@@ -440,49 +422,115 @@ enum UDPFlowSOCKSRelay {
         }
     }
 
+    private typealias DownlinkPipeline =
+        UDPRelayDownlinkPipeline<(Data, Network.NWEndpoint)>
+
+    /// Receiving and writing overlap: the relay connection is read by a loop
+    /// that never waits for the application flow, and the pipeline hands
+    /// everything queued during one write to the next `writeDatagrams` call.
+    /// One write in flight used to hold back every datagram behind it.
     private static func downlink(
         channel: UDPFlowChannel,
         association: UDPAssociation,
+        control: RelayStreamConnection,
         traffic: ProviderTrafficLedger,
         logger: Logger
     ) async throws {
-        while !Task.isCancelled {
-            guard let datagramConnection = association.datagramConnection else {
-                throw RelayError.socksUnavailable
+        let flow = channel.flow
+        let codec = channel.codec
+        let generation = association.generation
+        let pipeline = DownlinkPipeline(
+            write: { batch, completion in
+                flow.writeDatagrams(batch) { error in
+                    completion(error)
+                }
+            },
+            written: { batch, dropped in
+                if dropped > 0 {
+                    logger.debug(
+                        "udp-receive-overflow trial=\(generation, privacy: .public) dropped=\(dropped)"
+                    )
+                }
+                for (payload, _) in batch {
+                    traffic.recordDownload(
+                        payload.count,
+                        transactionID: generation
+                    )
+                }
             }
-            let packet = try await receiveMessage(from: datagramConnection)
-            if packet.isEmpty {
-                return
-            }
-            let decoded: (payload: Data, endpoint: Network.NWEndpoint)?
-            do {
-                decoded = try channel.codec.decode(packet: packet)
-            } catch {
-                // A single malformed datagram is not a reason to retire the
-                // association, let alone the application's socket.
-                logger.debug(
-                    "udp-receive-dropped trial=\(association.generation, privacy: .public) code=\(diagnosticCode(error), privacy: .public)"
-                )
-                continue
-            }
-            guard let decoded else {
-                logger.debug(
-                    "udp-receive-unmapped trial=\(association.generation, privacy: .public)"
-                )
-                continue
-            }
-            do {
-                try await writeDatagrams(
-                    [(decoded.payload, decoded.endpoint)],
-                    to: channel.flow
-                )
-            } catch {
-                throw FlowFailure(underlying: error)
-            }
-            traffic.recordDownload(
-                decoded.payload.count,
-                transactionID: association.generation
+        )
+        // The receive loop is not awaited: the frame it waits on ends only
+        // when the relay's shutdown tears the connection down, which happens
+        // after this returns.
+        let receiver = Task {
+            await receiveDownlink(
+                from: control,
+                into: pipeline,
+                codec: codec,
+                generation: generation,
+                logger: logger
             )
+        }
+        defer { receiver.cancel() }
+        // Cancelling this task stops the pipeline through its waiter.
+        switch await pipeline.wait() {
+        case .finished:
+            return
+        case let .receiveFailed(error):
+            throw error
+        case let .writeFailed(error):
+            throw FlowFailure(underlying: error)
+        case .stopped:
+            throw CancellationError()
+        }
+    }
+
+    /// Reads the association's datagrams until the connection ends or the
+    /// pipeline closes. A connection end or failure is reported behind the
+    /// datagrams already accepted.
+    private static func receiveDownlink(
+        from control: RelayStreamConnection,
+        into pipeline: DownlinkPipeline,
+        codec: UDPRelayDatagramCodec,
+        generation: String,
+        logger: Logger
+    ) async {
+        do {
+            while !Task.isCancelled {
+                // One frame is one datagram. `nil` is the entry ending the
+                // association; a cut connection throws and ends it the same
+                // way.
+                guard let packet = try await control.receiveFrame() else {
+                    pipeline.finish()
+                    return
+                }
+                let decoded: (payload: Data, endpoint: Network.NWEndpoint)?
+                do {
+                    decoded = try codec.decode(packet: packet)
+                } catch {
+                    // A single malformed datagram is not a reason to retire
+                    // the association, let alone the application's socket.
+                    logger.debug(
+                        "udp-receive-dropped trial=\(generation, privacy: .public) code=\(diagnosticCode(error), privacy: .public)"
+                    )
+                    continue
+                }
+                guard let decoded else {
+                    logger.debug(
+                        "udp-receive-unmapped trial=\(generation, privacy: .public)"
+                    )
+                    continue
+                }
+                let result = pipeline.push(
+                    (decoded.payload, decoded.endpoint),
+                    byteCount: decoded.payload.count
+                )
+                if result == .closed {
+                    return
+                }
+            }
+        } catch {
+            pipeline.finish(throwing: error)
         }
     }
 
@@ -502,8 +550,11 @@ enum UDPFlowSOCKSRelay {
         switch error {
         case RelayError.invalidEndpoint:
             return "invalid-endpoint"
-        case RelayError.socksUnavailable:
+        case RelayError.socksUnavailable,
+             RelayStreamConnectionError.unavailable:
             return "socks-unavailable"
+        case RelayStreamFrameError.malformed:
+            return "relay-frame"
         case RelayError.socksProtocol:
             return "socks-protocol"
         case RelayError.flowClosed:
@@ -539,14 +590,33 @@ enum UDPFlowSOCKSRelay {
         }
     }
 
-    private static func associateUDP(
-        _ connection: NWConnection,
+    /// The application socket's own local address and port, which macOS
+    /// reports once the flow is open. A zero port means the socket has none
+    /// yet, and then there is nothing to state.
+    private static func localSocket(
+        of flow: NEAppProxyUDPFlow
+    ) -> (host: Network.NWEndpoint.Host, port: UInt16)? {
+        guard
+            case let .hostPort(host, port) = flow.localFlowEndpoint,
+            port.rawValue != 0
+        else {
+            return nil
+        }
+        return (host, port.rawValue)
+    }
+
+    /// SOCKS5 UDP ASSOCIATE against the session entry on the relay socket.
+    /// On return the connection carries the association's datagrams.
+    static func associateUDP(
+        _ connection: RelayStreamConnection,
         credentials: SOCKSCredentials?,
-        boundInterface: String?
-    ) async throws -> Network.NWEndpoint {
+        boundInterface: String?,
+        sourcePort: UInt16? = nil,
+        sourceAddress: Network.NWEndpoint.Host? = nil
+    ) async throws {
         let method: UInt8 = credentials == nil ? 0x00 : 0x02
-        try await send(Data([0x05, 0x01, method]), to: connection)
-        let greeting = try await receiveExactly(2, from: connection)
+        try await connection.send(Data([0x05, 0x01, method]))
+        let greeting = try await connection.receiveExactly(2)
         guard greeting == Data([0x05, method]) else {
             throw RelayError.socksProtocol("authentication rejected")
         }
@@ -554,14 +624,17 @@ enum UDPFlowSOCKSRelay {
             try await authenticate(credentials, connection: connection)
         }
 
-        // UDP ASSOCIATE with 0.0.0.0:0 asks the server to select its relay.
-        // A bound flow uses the authenticated domain envelope to preserve the
-        // interface macOS already selected; it is not a routing destination.
+        // UDP ASSOCIATE with 0.0.0.0:0: the client address is not known to
+        // the entry and does not need to be. When the application socket has
+        // a bound interface or a local port, the authenticated domain envelope
+        // states those socket facts instead; it is not a routing destination.
         var request = Data([0x05, 0x03, 0x00])
-        if let boundInterface {
+        if boundInterface != nil || sourcePort != nil {
             guard let metadata =
-                    TransparentProxyFlowMetadata.encodeBoundAssociation(
-                        boundInterface: boundInterface
+                    TransparentProxyFlowMetadata.encodeUDPAssociation(
+                        boundInterface: boundInterface,
+                        sourcePort: sourcePort,
+                        sourceAddress: sourceAddress
                     )
             else {
                 throw RelayError.invalidEndpoint
@@ -573,54 +646,35 @@ enum UDPFlowSOCKSRelay {
             request.append(contentsOf: [0x01, 0x00, 0x00, 0x00, 0x00])
         }
         request.append(contentsOf: [0x00, 0x00])
-        try await send(request, to: connection)
-        let header = try await receiveExactly(4, from: connection)
+        try await connection.send(request)
+        let header = try await connection.receiveExactly(4)
         guard header[0] == 0x05, header[1] == 0x00 else {
             throw RelayError.socksProtocol("UDP associate rejected")
         }
-        let host: Network.NWEndpoint.Host
+        let addressLength: Int
         switch header[3] {
         case 0x01:
-            let raw = try await receiveExactly(4, from: connection)
-            if raw == Data([0, 0, 0, 0]) {
-                host = .ipv4(IPv4Address.loopback)
-            } else {
-                host = Network.NWEndpoint.Host(
-                    "\(raw[0]).\(raw[1]).\(raw[2]).\(raw[3])"
-                )
-            }
+            addressLength = 4
         case 0x03:
-            let length = try await receiveExactly(1, from: connection)
-            let raw = try await receiveExactly(Int(length[0]), from: connection)
-            guard let name = String(data: raw, encoding: .utf8) else {
-                throw RelayError.socksProtocol("invalid relay hostname")
-            }
-            host = Network.NWEndpoint.Host(name)
+            let length = try await connection.receiveExactly(1)
+            addressLength = Int(length[0])
         case 0x04:
-            let raw = try await receiveExactly(16, from: connection)
-            guard let address = IPv6Address(raw) else {
-                throw RelayError.socksProtocol("invalid IPv6 relay address")
-            }
-            host = address == IPv6Address.any
-                ? .ipv6(IPv6Address.loopback)
-                : .ipv6(address)
+            addressLength = 16
         default:
             throw RelayError.socksProtocol("invalid relay address type")
         }
-        let portData = try await receiveExactly(2, from: connection)
-        let port = UInt16(portData[0]) << 8 | UInt16(portData[1])
-        guard
-            let relayPort = Network.NWEndpoint.Port(rawValue: port),
-            port != 0
-        else {
-            throw RelayError.socksProtocol("invalid relay port")
+        let endpoint = try await connection.receiveExactly(addressLength + 2)
+        // The relay socket entry announces no relay endpoint: datagrams follow
+        // on this connection. An entry that names a port expects them on a UDP
+        // socket this side must not open.
+        guard endpoint.suffix(2) == Data([0x00, 0x00]) else {
+            throw RelayError.socksProtocol("unexpected UDP relay endpoint")
         }
-        return .hostPort(host: host, port: relayPort)
     }
 
     private static func authenticate(
         _ credentials: SOCKSCredentials,
-        connection: NWConnection
+        connection: RelayStreamConnection
     ) async throws {
         let username = Array(credentials.username.utf8)
         let password = Array(credentials.password.utf8)
@@ -636,8 +690,8 @@ enum UDPFlowSOCKSRelay {
         request.append(contentsOf: username)
         request.append(UInt8(password.count))
         request.append(contentsOf: password)
-        try await send(request, to: connection)
-        let response = try await receiveExactly(2, from: connection)
+        try await connection.send(request)
+        let response = try await connection.receiveExactly(2)
         guard response == Data([0x01, 0x00]) else {
             throw RelayError.socksProtocol("authentication failed")
         }
@@ -652,50 +706,6 @@ enum UDPFlowSOCKSRelay {
                     completion(.failure(error))
                 } else {
                     completion(.success(datagrams))
-                }
-            }
-        }
-    }
-
-    private static func writeDatagrams(
-        _ datagrams: [(Data, Network.NWEndpoint)],
-        to flow: NEAppProxyUDPFlow
-    ) async throws {
-        let _: Void = try await awaitRelayCallback { completion in
-            flow.writeDatagrams(datagrams) { error in
-                if let error {
-                    completion(.failure(error))
-                } else {
-                    completion(.success(()))
-                }
-            }
-        }
-    }
-
-    /// A SOCKS UDP association exists only while its TCP control connection is
-    /// alive. Any EOF, error, or unexpected payload invalidates the UDP relay.
-    private static func monitorControl(
-        _ connection: NWConnection
-    ) async throws {
-        let _: Void = try await awaitRelayCallback { completion in
-            connection.receive(
-                minimumIncompleteLength: 1,
-                maximumLength: 1
-            ) { data, _, isComplete, error in
-                if let error {
-                    completion(.failure(error))
-                } else if let data, !data.isEmpty {
-                    completion(
-                        .failure(
-                            RelayError.socksProtocol(
-                                "unexpected UDP control payload"
-                            )
-                        )
-                    )
-                } else if isComplete {
-                    completion(.failure(RelayError.associationEnded))
-                } else {
-                    completion(.failure(RelayError.socksUnavailable))
                 }
             }
         }
@@ -716,91 +726,6 @@ enum UDPFlowSOCKSRelay {
             }
         }
     }
-
-    private static func start(_ connection: NWConnection) async throws {
-        let _: Void = try await awaitRelayCallback { completion in
-            let gate = UDPRelayGate()
-            connection.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    if gate.take() {
-                        completion(.success(()))
-                    }
-                case let .failed(error):
-                    if gate.take() {
-                        completion(.failure(error))
-                    }
-                case .cancelled:
-                    if gate.take() {
-                        completion(.failure(RelayError.socksUnavailable))
-                    }
-                default:
-                    break
-                }
-            }
-            connection.start(queue: .global(qos: .userInitiated))
-        }
-    }
-
-    private static func send(
-        _ data: Data,
-        to connection: NWConnection
-    ) async throws {
-        let _: Void = try await awaitRelayCallback { completion in
-            connection.send(content: data, completion: .contentProcessed { error in
-                if let error {
-                    completion(.failure(error))
-                } else {
-                    completion(.success(()))
-                }
-            })
-        }
-    }
-
-    private static func receiveExactly(
-        _ length: Int,
-        from connection: NWConnection
-    ) async throws -> Data {
-        var result = Data()
-        while result.count < length {
-            let remaining = length - result.count
-            let chunk: Data = try await awaitRelayCallback { completion in
-                connection.receive(
-                    minimumIncompleteLength: 1,
-                    maximumLength: remaining
-                ) { data, _, _, error in
-                    if let error {
-                        completion(.failure(error))
-                    } else if let data, !data.isEmpty {
-                        completion(.success(data))
-                    } else {
-                        completion(.failure(RelayError.socksUnavailable))
-                    }
-                }
-            }
-            result.append(chunk)
-        }
-        return result
-    }
-
-    private static func receiveMessage(
-        from connection: NWConnection
-    ) async throws -> Data {
-        try await awaitRelayCallback { completion in
-            connection.receiveMessage { data, _, isComplete, error in
-                if let error {
-                    completion(.failure(error))
-                } else if let data {
-                    completion(.success(data))
-                } else if isComplete {
-                    completion(.success(Data()))
-                } else {
-                    completion(.failure(RelayError.socksUnavailable))
-                }
-            }
-        }
-    }
-
 }
 
 private final class UDPRelayGate: @unchecked Sendable {
@@ -820,7 +745,7 @@ private final class UDPRelayGate: @unchecked Sendable {
     }
 }
 
-/// The loopback connections of one SOCKS UDP association.
+/// The relay socket connection of one SOCKS UDP association.
 ///
 /// Tearing an association down is idempotent and never touches the flow, so a
 /// registry cancellation and a natural failure cannot turn into a double close
@@ -830,29 +755,26 @@ private final class UDPAssociation: @unchecked Sendable {
     let generation: String
 
     private let lock = NSLock()
-    private let control: NWConnection
-    private var datagram: NWConnection?
+    private let control: RelayStreamConnection
+    private var associated = false
     private var torn = false
 
-    init(control: NWConnection, generation: String) {
+    init(control: RelayStreamConnection, generation: String) {
         self.control = control
         self.generation = generation
     }
 
-    var datagramConnection: NWConnection? {
+    /// Where the flow's datagrams go once the entry has accepted the
+    /// association. Before that the connection still carries the handshake.
+    var datagramStream: RelayStreamConnection? {
         lock.lock()
         defer { lock.unlock() }
-        return torn ? nil : datagram
+        return associated && !torn ? control : nil
     }
 
-    func install(datagram: NWConnection) {
+    func markAssociated() {
         lock.lock()
-        if torn {
-            lock.unlock()
-            datagram.forceCancel()
-            return
-        }
-        self.datagram = datagram
+        associated = true
         lock.unlock()
     }
 
@@ -863,21 +785,12 @@ private final class UDPAssociation: @unchecked Sendable {
             return
         }
         torn = true
-        let datagramConnection = datagram
-        datagram = nil
         lock.unlock()
 
         // An association is only ever retired because its engine generation or
-        // its listener is gone. Graceful protocol shutdown of a loopback
-        // connection whose peer has vanished can hang, so always force.
-        let cancellationError = error ?? AppProxyFlowCloseError.aborted
-        RelayConnectionCancellation.cancel(control, error: cancellationError)
-        if let datagramConnection {
-            RelayConnectionCancellation.cancel(
-                datagramConnection,
-                error: cancellationError
-            )
-        }
+        // its listener is gone. Graceful shutdown of a connection whose peer
+        // has vanished can hang, so always force.
+        control.cancel(with: error ?? AppProxyFlowCloseError.aborted)
     }
 }
 

@@ -70,6 +70,7 @@ private struct MenuBarLabel: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let connected: Bool
+    let proxyOnly: Bool
     let connecting: Bool
     let hasError: Bool
     let updateAvailable: Bool
@@ -77,7 +78,7 @@ private struct MenuBarLabel: View {
     @State private var animationFrame = 0
 
     private var connection: MenuBarStatusIcon.ConnectionState {
-        if connected { return .connected }
+        if connected { return proxyOnly ? .connectedProxyOnly : .connected }
         if connecting { return .connecting }
         return .disconnected
     }
@@ -159,6 +160,21 @@ private struct MenuBarLabel: View {
     }
 }
 
+private struct SettingsCommand: View {
+    @Environment(\.openWindow) private var openWindow
+    let title: String
+
+    var body: some View {
+        Button(title) {
+            ApplicationWindowLifecycleController.shared
+                .prepareToPresentSettingsWindow()
+            openWindow(id: "settings")
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        .keyboardShortcut(",", modifiers: .command)
+    }
+}
+
 struct XDialApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var state = AppState()
@@ -174,6 +190,8 @@ struct XDialApp: App {
         } label: {
             MenuBarLabel(
                 connected: state.isConnected,
+                proxyOnly: state.isConnected
+                    && state.committedIngress?.mode == .localSOCKS,
                 connecting: state.isBusy,
                 hasError: state.hasMenuBarError,
                 updateAvailable: updateChecker.isUpdateAvailable
@@ -184,6 +202,11 @@ struct XDialApp: App {
         }
         .menuBarExtraStyle(.window)
         .commands {
+            // 菜单栏应用没有常显的 App 菜单，但 key equivalent 仍经主菜单分派：
+            // Popover 与各窗口获得焦点时 ⌘, 都打开设置。
+            CommandGroup(replacing: .appSettings) {
+                SettingsCommand(title: state.tr("设置…", "Settings…"))
+            }
             CommandGroup(replacing: .appTermination) {
                 Button(state.tr("退出 \(XDialBuildIdentity.productTitle)", "Quit \(XDialBuildIdentity.productTitle)")) {
                     MenuBarRecoveryController.shared.requestQuit()
@@ -195,6 +218,7 @@ struct XDialApp: App {
         Window("\(XDialBuildIdentity.productTitle) 设置", id: "settings") {
             SettingsView()
                 .environmentObject(state)
+                .environment(\.appUpdateChecker, updateChecker)
                 .tint(XDialPalette.accent)
                 .background(SettingsWindowChrome())
         }
@@ -453,13 +477,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if terminationTask != nil {
             return .terminateCancel
         }
-        if InstallationCoordinator.shared.isInstalling {
-            MenuBarRecoveryController.shared.cancelQuit()
-            appLog(
-                "application termination: installation transaction active"
-            )
-            return .terminateCancel
-        }
         let recovery = MenuBarRecoveryController.shared
         let event = NSAppleEventManager.shared().currentAppleEvent
         let isSystemQuit = event?.eventClass == kCoreEventClass
@@ -468,38 +485,47 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             recovery.suppressMenuRemovalTermination()
             return .terminateCancel
         }
+        // Quitting always succeeds. An installation stops at a recoverable point
+        // and a network transaction drains, each within a bounded wait.
+        let installation = InstallationCoordinator.shared
         let engine = GoEngine.shared
-        guard Self.requiresTerminationDrain(engine) else {
+        guard installation.isInstalling || Self.requiresTerminationDrain(engine) else {
             appLog("application termination: no active network transaction")
             return .terminateNow
         }
 
         // terminateLater 会让 NSApplication.terminate() 进入嵌套 RunLoop；
         // NE 的 completion 与 MainActor 投影在这个状态下都可能无法推进。先
-        // cancel 本轮退出，让主事件循环继续跑；回滚闭合后再发起第二轮退出。
-        appLog("application termination: draining active network transaction")
-        engine.stop(userInitiated: true)
-        let deadline = Date().addingTimeInterval(12)
+        // cancel 本轮退出，让主事件循环继续跑；收尾完成后再发起第二轮退出。
         terminationTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            while Date() < deadline,
-                  Self.requiresTerminationDrain(engine) {
-                try? await Task.sleep(nanoseconds: 100_000_000)
+            if installation.isInstalling {
+                appLog("application termination: stopping installation transaction")
+                await installation.stopForTermination(timeout: 5)
             }
             if Self.requiresTerminationDrain(engine) {
-                let report = engine.connectionReport
-                let reportState = report?.state.rawValue ?? "none"
-                appLog(
-                    "application termination: network drain timed out; "
-                        + "status=\(engine.status) "
-                        + "report=\(reportState) "
-                        + "rollback_complete="
-                        + "\(report?.rollbackComplete ?? false) "
-                        + "system_takeover_removed="
-                        + "\(report?.systemTakeoverRemoved ?? false)"
-                )
-            } else {
-                appLog("application termination: network drain completed")
+                appLog("application termination: draining active network transaction")
+                engine.stop(userInitiated: true)
+                let deadline = Date().addingTimeInterval(12)
+                while Date() < deadline,
+                      Self.requiresTerminationDrain(engine) {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+                if Self.requiresTerminationDrain(engine) {
+                    let report = engine.connectionReport
+                    let reportState = report?.state.rawValue ?? "none"
+                    appLog(
+                        "application termination: network drain timed out; "
+                            + "status=\(engine.status) "
+                            + "report=\(reportState) "
+                            + "rollback_complete="
+                            + "\(report?.rollbackComplete ?? false) "
+                            + "system_takeover_removed="
+                            + "\(report?.systemTakeoverRemoved ?? false)"
+                    )
+                } else {
+                    appLog("application termination: network drain completed")
+                }
             }
             self.terminationApproved = true
             self.terminationTask = nil

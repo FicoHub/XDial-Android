@@ -112,7 +112,7 @@ struct InstallationView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(task.name)
                             .font(.system(size: 13, weight: .medium))
-                        Text(task.error?.message ?? task.detail)
+                        Text(task.error?.message ?? approvalGuidance(for: task) ?? task.detail)
                             .font(.caption)
                             .foregroundStyle(
                                 task.state == .failed
@@ -131,6 +131,12 @@ struct InstallationView: View {
                         .controlSize(.small)
                     } else if task.state == .running {
                         ProgressView().controlSize(.small)
+                    } else if task.state == .waitingForApproval {
+                        Button(state.tr("打开系统设置", "Open System Settings")) {
+                            coordinator.openApprovalSettings(for: task.id)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
                     } else {
                         Text(stateText(task.state))
                             .font(.caption)
@@ -152,6 +158,27 @@ struct InstallationView: View {
         .padding(.horizontal, 14)
         .background(.quaternary.opacity(0.5))
         .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    /// Approval is the one step only the user can finish, so the row says
+    /// exactly where it lives instead of assuming System Settings stayed open.
+    private func approvalGuidance(for task: InstallationTaskReport) -> String? {
+        guard task.state == .waitingForApproval else { return nil }
+        let name = XDialBuildIdentity.applicationDisplayName
+        switch task.id {
+        case "helper":
+            return state.tr(
+                "在「通用 → 登录项与扩展」的「App 后台活动」中，打开 \(name)。",
+                "In General → Login Items & Extensions, turn on \(name) under App Background Activity."
+            )
+        case "system-extension":
+            return state.tr(
+                "在「通用 → 登录项与扩展」最下方的「扩展」里找到 \(name)，点右侧的 ⓘ，打开「网络扩展」。",
+                "In General → Login Items & Extensions, find \(name) under Extensions at the bottom, click ⓘ and turn on Network Extensions."
+            )
+        default:
+            return nil
+        }
     }
 
     private var ssidAccessTask: some View {
@@ -221,8 +248,8 @@ struct InstallationView: View {
                     ))
                     .font(.system(size: 12, weight: .medium))
                     Text(state.tr(
-                        "包括所有版本共用的配置，以及 XDial、Debug、Next 留下的旧配置和密码",
-                        "Includes shared configuration and legacy settings and passwords from XDial, Debug, and Next"
+                        "包括所有版本共用的配置，以及各版本留下的旧配置和密码",
+                        "Includes shared configuration and legacy settings and passwords from every edition"
                     ))
                     .font(.system(size: 10.5))
                     .foregroundStyle(
@@ -392,8 +419,8 @@ struct InstallationView: View {
         switch coordinator.report.state {
         case .waitingForApproval:
             return state.tr(
-                "系统设置已经打开；完成 macOS 要求的批准后会自动继续。",
-                "System Settings is open; setup continues after macOS approval."
+                "请按下方提示在系统设置中批准；批准后会自动继续。",
+                "Approve \(XDialBuildIdentity.applicationDisplayName) in System Settings as shown below; setup then continues."
             )
         case .ready:
             if needsSSIDAccess {
@@ -458,8 +485,8 @@ struct InstallationView: View {
     private var uninstallConfirmationMessage: String {
         if deleteDataOnUninstall {
             return state.tr(
-                "XDial 将被移到废纸篓。所有版本共用的配置，以及 XDial、Debug、Next 的旧配置和保存的密码都会被永久删除。请先退出其他版本。",
-                "XDial will be moved to Trash. Shared configuration and legacy settings and saved passwords from XDial, Debug, and Next will be permanently deleted. Quit other versions first."
+                "XDial 将被移到废纸篓。所有版本共用的配置，以及各版本的旧配置和保存的密码都会被永久删除。请先退出其他版本。",
+                "XDial will be moved to Trash. Shared configuration and legacy settings and saved passwords from every edition will be permanently deleted. Quit other versions first."
             )
         }
         return state.tr(
@@ -585,9 +612,10 @@ struct InstallationView: View {
                 "macOS requires location access to provide the current Wi-Fi name; XDial only uses it to match scenarios."
             )
         case .denied:
+            let name = XDialBuildIdentity.applicationDisplayName
             return state.tr(
-                "请在系统设置中允许 XDial 访问位置，否则场景不会随 Wi-Fi 自动切换。",
-                "Allow XDial location access in System Settings, or scenarios cannot switch automatically with Wi-Fi."
+                "请在系统设置中允许 \(name) 访问位置，否则场景不会随 Wi-Fi 自动切换。",
+                "Allow \(name) location access in System Settings, or scenarios cannot switch automatically with Wi-Fi."
             )
         case .unavailable:
             return state.tr(

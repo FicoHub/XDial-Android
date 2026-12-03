@@ -126,10 +126,14 @@ type Libbox struct {
 	switchCleanupMu          sync.Mutex
 	debugRoutingProbeEnabled bool
 	routingProbe             *routingProbeTracker
-	stateLocks               []*os.File
-	anyConnectDiagnostics    stdjson.RawMessage
-	anyConnectLine           *anyConnectLineRuntime
-	anyConnectConfig         engine.VPNConfig
+	// dataPlaneLogSink 是之后启动的每一代 Box 的日志出口，见 dataplane_log.go。
+	dataPlaneLogSink DataPlaneLogSink
+	// traffic 是跨 Box 代共享的全线路累计流量，见 traffic_counter.go。
+	traffic               trafficCounter
+	stateLocks            []*os.File
+	anyConnectDiagnostics stdjson.RawMessage
+	anyConnectLine        *anyConnectLineRuntime
+	anyConnectConfig      engine.VPNConfig
 	// anyConnectRuntimeIdentity is an opaque, Provider-memory-only identity
 	// produced from the effective AnyConnect connection parameters (including
 	// credentials).  It is deliberately separate from Line ID and the complete
@@ -164,6 +168,7 @@ type Libbox struct {
 	switchRetireInProgress      bool
 	switchRetireDone            chan struct{}
 	anyConnectRetryDelays       []time.Duration
+	recoveryGate                lineRecoveryGate
 	probeOutboundAddressFunc    func(
 		context.Context,
 		adapter.Outbound,
@@ -1212,6 +1217,7 @@ func (l *Libbox) coldStart(
 	l.startPreparationUsers.Add(1)
 	platform := l.platform
 	debugRoutingProbeEnabled := l.debugRoutingProbeEnabled
+	dataPlaneLogSink := l.dataPlaneLogSink
 	l.lastError = ""
 	l.dnsJSON = ""
 	l.anyConnectDiagnostics = nil
@@ -1338,6 +1344,8 @@ func (l *Libbox) coldStart(
 			if startErr != nil {
 				startErr = fmt.Errorf("construct sing-box: %w", startErr)
 			} else {
+				attachDataPlaneLog(instance, dataPlaneLogSink)
+				instance.Router().AppendTracker(&l.traffic)
 				if debugRoutingProbeEnabled {
 					routingProbe = newRoutingProbeTracker()
 					instance.Router().AppendTracker(routingProbe)
@@ -1536,6 +1544,7 @@ func (l *Libbox) createAnyConnectRuntimeCapability(
 		dnsJSON:  string(dnsData),
 		revision: 1,
 	}
+	capability.line.setWake(capability.wakeForUse)
 	capability.attachOwner(l, false)
 	return capability, nil
 }
@@ -1825,6 +1834,7 @@ func (l *Libbox) prepareSwitch(
 	baseCtx, cancel := context.WithCancel(context.Background())
 	l.switchPreparationCancel = cancel
 	debugRoutingProbeEnabled := l.debugRoutingProbeEnabled
+	dataPlaneLogSink := l.dataPlaneLogSink
 	// Stop cancels preparation and waits for this borrower before it closes any
 	// Box or invokes the pool-wide StopAll teardown boundary.
 	l.switchPreparationUsers.Add(1)
@@ -1923,7 +1933,7 @@ func (l *Libbox) prepareSwitch(
 			if err == nil {
 				if network := firstLineNetworkGeneration(networkGenerations); network != nil {
 					candidateAnyConnect.attachOwner(l, true)
-					candidateAnyConnect.observeNetwork(network.epoch, targetAnyConnectConfig)
+					candidateAnyConnect.observeNetwork(network.epoch, network.underlay, targetAnyConnectConfig)
 				}
 			}
 		}
@@ -1968,6 +1978,8 @@ func (l *Libbox) prepareSwitch(
 			if err != nil {
 				err = fmt.Errorf("construct switch sing-box: %w", err)
 			} else {
+				attachDataPlaneLog(instance, dataPlaneLogSink)
+				instance.Router().AppendTracker(&l.traffic)
 				var routingProbe *routingProbeTracker
 				if debugRoutingProbeEnabled {
 					routingProbe = newRoutingProbeTracker()
@@ -2769,9 +2781,19 @@ func (l *Libbox) monitorSession(generation uint64, cSess *session.ConnSession) {
 		ownerCtx := capability.attachOwner(l, l.activeNetworkReadiness != nil)
 		diagnostics := validAnyConnectDiagnostics(engine.AnyConnectSessionDiagnostics(cSess))
 		l.anyConnectDiagnostics = diagnostics
-		failureMessage := anyConnectFailureMessage(diagnostics)
-		l.lastError = failureMessage
+		endedIdle := anyConnectSessionEndedIdle(diagnostics)
+		if endedIdle {
+			// The server applied its idle policy; that is not a failure.
+			l.lastError = ""
+		} else {
+			l.lastError = anyConnectFailureMessage(diagnostics)
+		}
+		dataPlaneLogSink := l.dataPlaneLogSink
 		l.mu.Unlock()
+		reportAnyConnectSessionClose(dataPlaneLogSink, diagnostics)
+		if endedIdle && capability.parkDormant(cSess) {
+			return
+		}
 		_ = capability.ensureTransport(ownerCtx, false)
 		capability.waitRecoverySettlement()
 		return
@@ -2798,7 +2820,9 @@ func (l *Libbox) monitorSession(generation uint64, cSess *session.ConnSession) {
 	failureMessage := anyConnectFailureMessage(anyConnectDiagnostics)
 	l.lastError = failureMessage
 	l.runtimeUsers.Add(1)
+	dataPlaneLogSink := l.dataPlaneLogSink
 	l.mu.Unlock()
+	reportAnyConnectSessionClose(dataPlaneLogSink, anyConnectDiagnostics)
 
 	// Close only the failed Line's bridge. The sing-box instance, Tailscale
 	// endpoint, Transparent Proxy ingress and state locks remain owned by the
@@ -2836,9 +2860,18 @@ func (l *Libbox) reconnectAnyConnect(
 	capability *anyConnectRuntimeCapability,
 	config engine.VPNConfig,
 ) bool {
-	for attempt := 1; attempt <= maxAnyConnectReconnectAttempts; attempt++ {
-		delay := l.anyConnectReconnectDelay(attempt)
-		if !waitForAnyConnectReconnect(runtimeCtx, delay) {
+	// Same gate as the capability owner: attempts are made and counted only on
+	// a network the host reports usable.
+	budget := l.newAnyConnectRecoveryBudget(func(reason string, used int) {
+		l.notifyStatus(anyConnectLineWaitingStatusJSON(
+			reason,
+			used,
+			maxAnyConnectReconnectAttempts,
+		))
+	}, nil)
+	for {
+		attempt, err := budget.next(runtimeCtx)
+		if err != nil {
 			return false
 		}
 		l.notifyStatus(anyConnectLineStatusJSON(
@@ -2850,22 +2883,26 @@ func (l *Libbox) reconnectAnyConnect(
 		vpnInfo, err := l.vpn.Connect(config)
 		if err != nil {
 			l.vpn.Disconnect()
+			budget.settle()
 			continue
 		}
 		dnsServers := anyConnectDNSServers(vpnInfo.DNS)
 		if len(dnsServers) == 0 {
 			l.vpn.Disconnect()
+			budget.settle()
 			continue
 		}
 		bridge, err := engine.NewVPNBridge(vpnInfo.VPNAddress, vpnInfo.MTU)
 		if err != nil {
 			l.vpn.Disconnect()
+			budget.settle()
 			continue
 		}
 		cSess := l.vpn.Session()
 		if cSess == nil {
 			bridge.Close()
 			l.vpn.Disconnect()
+			budget.settle()
 			continue
 		}
 		bridge.Start(cSess)
@@ -2914,7 +2951,6 @@ func (l *Libbox) reconnectAnyConnect(
 		go l.monitorSession(generation, cSess)
 		return true
 	}
-	return false
 }
 
 func (l *Libbox) anyConnectReconnectDelay(attempt int) time.Duration {
@@ -2959,6 +2995,33 @@ func anyConnectLineStatusJSON(
 	})
 	if err != nil {
 		return `{"status":"line_reconnecting","line_type":"vpn"}`
+	}
+	return string(data)
+}
+
+// anyConnectLineWaitingStatusJSON reports that local recovery is suspended
+// because the host reports the system asleep or no usable Underlay. attempt is
+// the number of attempts already counted on a usable network.
+func anyConnectLineWaitingStatusJSON(
+	reason string,
+	attempt,
+	maxAttempts int,
+) string {
+	data, err := stdjson.Marshal(struct {
+		Status      string `json:"status"`
+		LineType    string `json:"line_type"`
+		Attempt     int    `json:"attempt"`
+		MaxAttempts int    `json:"max_attempts"`
+		Reason      string `json:"reason"`
+	}{
+		Status:      "line_waiting",
+		LineType:    "vpn",
+		Attempt:     attempt,
+		MaxAttempts: maxAttempts,
+		Reason:      reason,
+	})
+	if err != nil {
+		return `{"status":"line_waiting","line_type":"vpn"}`
 	}
 	return string(data)
 }

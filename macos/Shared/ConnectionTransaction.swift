@@ -266,18 +266,27 @@ struct AnyConnectLineRuntimeStatus: Decodable, Equatable {
     enum State: String, Decodable {
         case reconnecting = "line_reconnecting"
         case connected = "line_connected"
+        /// 宿主报告系统休眠或没有可用 Underlay，局部恢复暂停且不计次。
+        case waiting = "line_waiting"
+        /// 服务器按空闲策略结束了会话。线路没有失败也不在恢复，下一次有连接或
+        /// DNS 查询要走它时才重新建立。
+        case idle = "line_idle"
     }
 
     let state: State
     let lineType: String
     let attempt: Int
     let maxAttempts: Int
+    /// `waiting` 携带 `system-asleep` 或 `underlay-unavailable`；
+    /// `idle` 携带 `server-idle-timeout`。
+    let reason: String?
 
     enum CodingKeys: String, CodingKey {
         case state = "status"
         case lineType = "line_type"
         case attempt
         case maxAttempts = "max_attempts"
+        case reason
     }
 
     var isAnyConnect: Bool {
@@ -624,10 +633,17 @@ struct ConnectionReport: Codable, Equatable {
     var tasks: [ConnectionTaskReport]
     let warnings: [ConnectionPlanWarning]
     var events: [ConnectionReportEvent]
+    /// How many events `events` no longer holds. A committed transaction keeps
+    /// recording for as long as it runs, so its event list is bounded: see
+    /// `trimEvents()`. Zero means the list is complete.
+    private(set) var droppedEventCount: Int
     var error: ConnectionReportError?
     var rollbackError: ConnectionReportError?
     var rollbackComplete: Bool
     var systemTakeoverRemoved: Bool
+    /// 本笔连接的流量入口。宿主建立完整连接时按当时的设置写入，场景切换沿用
+    /// 原连接；旧报告没有该字段时视为接管系统。
+    let ingress: ConnectionIngress
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
@@ -640,13 +656,19 @@ struct ConnectionReport: Codable, Equatable {
         case tasks
         case warnings
         case events
+        case droppedEventCount = "events_dropped"
         case error
         case rollbackError = "rollback_error"
         case rollbackComplete = "rollback_complete"
         case systemTakeoverRemoved = "system_takeover_removed"
+        case ingress
     }
 
-    init(transactionID: String, plan: ConnectionPlan) {
+    init(
+        transactionID: String,
+        plan: ConnectionPlan,
+        ingress: ConnectionIngress = .system
+    ) {
         let now = Date()
         schemaVersion = 3
         self.transactionID = transactionID
@@ -669,10 +691,12 @@ struct ConnectionReport: Codable, Equatable {
         }
         warnings = plan.warnings
         events = []
+        droppedEventCount = 0
         error = nil
         rollbackError = nil
         rollbackComplete = false
         systemTakeoverRemoved = true
+        self.ingress = ingress
         appendEvent(
             type: "transaction",
             state: ConnectionTransactionState.planning.rawValue
@@ -715,6 +739,10 @@ struct ConnectionReport: Codable, Equatable {
             [ConnectionReportEvent].self,
             forKey: .events
         ) ?? []
+        droppedEventCount = try values.decodeIfPresent(
+            Int.self,
+            forKey: .droppedEventCount
+        ) ?? 0
         error = try values.decodeIfPresent(
             ConnectionReportError.self,
             forKey: .error
@@ -731,6 +759,17 @@ struct ConnectionReport: Codable, Equatable {
             Bool.self,
             forKey: .systemTakeoverRemoved
         ) ?? false
+        ingress = try values.decodeIfPresent(
+            ConnectionIngress.self,
+            forKey: .ingress
+        ) ?? .system
+        guard ingress.isValid else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .ingress,
+                in: values,
+                debugDescription: "invalid connection ingress"
+            )
+        }
     }
 
     var currentTask: ConnectionTaskReport? {
@@ -966,43 +1005,7 @@ struct ConnectionReport: Codable, Equatable {
     /// `.disconnected` or `.invalid`.
     @discardableResult
     mutating func confirmSystemDisconnectRollback() -> Bool {
-        guard [
-            ConnectionTransactionState.failed,
-            .cancelled,
-        ].contains(state),
-            !rollbackComplete || !systemTakeoverRemoved
-        else {
-            return false
-        }
-
-        if let rollbackError {
-            guard
-                rollbackError.code ==
-                    "rollback-network-settings-failed",
-                rollbackError.taskID ==
-                    "ingress:transparent-proxy"
-            else {
-                return false
-            }
-        }
-
-        let sessionKinds = Set([
-            "line",
-            "subscription",
-            "dns",
-            "data_plane",
-            "ingress",
-        ])
-        let cleanupStillRunning = tasks.contains {
-            sessionKinds.contains($0.kind) && [
-                ConnectionTaskState.running,
-                .ready,
-                .committing,
-                .committed,
-                .rollingBack,
-            ].contains($0.state)
-        }
-        guard !cleanupStillRunning else {
+        guard canConfirmSystemDisconnectRollback else {
             return false
         }
 
@@ -1032,6 +1035,63 @@ struct ConnectionReport: Codable, Equatable {
             taskID: "ingress:transparent-proxy"
         )
         return true
+    }
+
+    /// Whether `confirmSystemDisconnectRollback` can still make this
+    /// unsafe terminal report safe once the system session is inactive. When
+    /// it cannot, no later Host fact completes the rollback.
+    var canConfirmSystemDisconnectRollback: Bool {
+        guard [
+            ConnectionTransactionState.failed,
+            .cancelled,
+        ].contains(state),
+            !rollbackComplete || !systemTakeoverRemoved
+        else {
+            return false
+        }
+
+        if let rollbackError {
+            guard
+                rollbackError.code ==
+                    "rollback-network-settings-failed",
+                rollbackError.taskID ==
+                    "ingress:transparent-proxy"
+            else {
+                return false
+            }
+        }
+
+        let sessionKinds = Set([
+            "line",
+            "subscription",
+            "dns",
+            "data_plane",
+            "ingress",
+        ])
+        return !tasks.contains {
+            sessionKinds.contains($0.kind) && [
+                ConnectionTaskState.running,
+                .ready,
+                .committing,
+                .committed,
+                .rollingBack,
+            ].contains($0.state)
+        }
+    }
+
+    /// The Host settles a transaction only after its system session was read
+    /// inactive. While that session stays inactive, a Provider copy of the
+    /// same transaction that is not terminal is its last entry before it
+    /// stopped, so it must not reopen the settled report.
+    func isHostSettlementSuccessor(
+        of providerReport: ConnectionReport
+    ) -> Bool {
+        transactionID == providerReport.transactionID
+            && ConnectionReportLiveProjection.isSafelySettledTerminal(self)
+            && ![
+                ConnectionTransactionState.failed,
+                .cancelled,
+            ].contains(providerReport.state)
     }
 
     /// Prevents the provider's final pre-disconnect journal entry from
@@ -1074,6 +1134,48 @@ struct ConnectionReport: Codable, Equatable {
             message: message,
             facts: facts
         ))
+        trimEvents()
+    }
+
+    /// How many of the newest events are kept once a transaction has committed.
+    static let recentEventLimit = 256
+
+    /// Bounds the event list of a long-running transaction.
+    ///
+    /// Everything up to the first commit stays: it is how this connection was
+    /// built, and it is bounded by the plan. After that a Line that recovers
+    /// every few minutes adds events for as long as the session lives, and the
+    /// whole report is rewritten and re-read on every change. Of those later
+    /// events only the newest `recentEventLimit` stay, together with the newest
+    /// fact-carrying event of each task and code, because the Line summary
+    /// reads current capability from those facts rather than from the wording.
+    /// Sequence numbers are never reused, so a gap marks where events left.
+    private mutating func trimEvents() {
+        guard events.count > Self.recentEventLimit else { return }
+        guard let commitIndex = events.firstIndex(where: {
+            $0.type == "transaction"
+                && $0.state == ConnectionTransactionState.committed.rawValue
+        }) else {
+            return
+        }
+        let historyStart = commitIndex + 1
+        let recentStart = events.count - Self.recentEventLimit
+        guard recentStart > historyStart else { return }
+
+        var seenFacts = Set<String>()
+        var keptFacts: [ConnectionReportEvent] = []
+        for event in events[historyStart..<recentStart].reversed()
+        where event.facts != nil {
+            if seenFacts.insert(event.taskID + "\u{0}" + event.code).inserted {
+                keptFacts.append(event)
+            }
+        }
+        let dropped = recentStart - historyStart - keptFacts.count
+        guard dropped > 0 else { return }
+        events = Array(events[..<historyStart])
+            + keptFacts.reversed()
+            + Array(events[recentStart...])
+        droppedEventCount += dropped
     }
 }
 

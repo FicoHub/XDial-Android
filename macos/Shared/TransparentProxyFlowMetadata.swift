@@ -200,9 +200,13 @@ enum TransparentProxyApplicationCredentialDecision: Equatable {
 enum TransparentProxyFlowMetadata {
     private static let addressMetadataMagic = Data([0x00, 0x58, 0x44, 0x01])
     private static let boundFlowMetadataMagic = Data([0x00, 0x58, 0x44, 0x02])
+    private static let udpAssociationMetadataMagic =
+        Data([0x00, 0x58, 0x44, 0x03])
     private static let hasEndpointFlag: UInt8 = 1 << 0
     private static let hasHostnameFlag: UInt8 = 1 << 1
     private static let hasBoundInterfaceFlag: UInt8 = 1 << 2
+    private static let hasSourcePortFlag: UInt8 = 1 << 3
+    private static let hasSourceAddressFlag: UInt8 = 1 << 4
 
     /// A connect-by-name UDP flow must stay a name at the SOCKS boundary.
     /// That lets the resolver selected by the matched App/Line rule choose the
@@ -270,8 +274,9 @@ enum TransparentProxyFlowMetadata {
         return encoded
     }
 
-    /// Carries the interface choice macOS already attached to a bound flow.
-    /// The authenticated loopback relay is only a transport envelope: the
+    /// Carries the interface choice macOS already made for the flow, see
+    /// `FlowSystemInterface`.
+    /// The authenticated relay socket is only a transport envelope: the
     /// active Scenario still selects the outbound, and only Direct restores
     /// this interface when it is the selected Line.
     static func encodeBoundFlow(
@@ -298,30 +303,85 @@ enum TransparentProxyFlowMetadata {
         )
     }
 
-    /// UDP ASSOCIATE has no single remote endpoint, but its socket still owns
-    /// the original bound-interface fact for every datagram in the flow.
-    static func encodeBoundAssociation(
-        boundInterface: String
+    /// UDP ASSOCIATE has no single remote endpoint. Its request address
+    /// instead states the facts of the application socket behind every
+    /// datagram: the interface macOS bound it to, its local port, and the
+    /// local address when it is not the wildcard. Direct and Tailscale bind
+    /// that port, because peers such as Screen Sharing's High Performance mode
+    /// send to the port they negotiated rather than to the source port they
+    /// observed; a peer's datagram goes to the most specific socket on the
+    /// port, so Direct also binds the application's own address.
+    static func encodeUDPAssociation(
+        boundInterface: String?,
+        sourcePort: UInt16?,
+        sourceAddress: Network.NWEndpoint.Host? = nil
     ) -> Data? {
-        encodeBoundMetadata(
-            endpoint: nil,
-            hostname: nil,
-            boundInterface: boundInterface
-        )
+        guard boundInterface != nil || sourcePort != nil else {
+            return nil
+        }
+        var flags: UInt8 = 0
+        var fields = Data()
+        if let boundInterface {
+            guard let interfaceBytes = interfaceBytes(boundInterface) else {
+                return nil
+            }
+            flags |= hasBoundInterfaceFlag
+            fields.append(UInt8(interfaceBytes.count))
+            fields.append(interfaceBytes)
+        }
+        if let sourcePort {
+            guard sourcePort != 0 else {
+                return nil
+            }
+            flags |= hasSourcePortFlag
+            fields.append(UInt8(sourcePort >> 8))
+            fields.append(UInt8(sourcePort & 0xff))
+            if let address = specificAddress(sourceAddress) {
+                flags |= hasSourceAddressFlag
+                fields.append(address.family)
+                fields.append(address.address)
+            }
+        }
+        var encoded = udpAssociationMetadataMagic
+        encoded.append(flags)
+        encoded.append(fields)
+        return encoded
+    }
+
+    /// A wildcard or link-local address states nothing a bind could use:
+    /// the wildcard is the default, and a link-local address needs its scope.
+    private static func specificAddress(
+        _ host: Network.NWEndpoint.Host?
+    ) -> (family: UInt8, address: Data)? {
+        switch host {
+        case let .ipv4(value)?:
+            guard value != .any, !value.isMulticast else {
+                return nil
+            }
+            return (0x01, value.rawValue)
+        case let .ipv6(value)?:
+            guard value != .any, !value.isLinkLocal, !value.isMulticast else {
+                return nil
+            }
+            return (0x04, value.rawValue)
+        default:
+            return nil
+        }
+    }
+
+    private static func interfaceBytes(_ boundInterface: String) -> Data? {
+        guard FlowSystemInterface.isCarriable(boundInterface) else {
+            return nil
+        }
+        return Data(boundInterface.utf8)
     }
 
     private static func encodeBoundMetadata(
-        endpoint: (family: UInt8, address: Data)?,
+        endpoint: (family: UInt8, address: Data),
         hostname: String?,
         boundInterface: String
     ) -> Data? {
-        let interfaceBytes = Data(boundInterface.utf8)
-        guard
-            !interfaceBytes.isEmpty,
-            interfaceBytes.count <= 15,
-            !interfaceBytes.contains(0),
-            interfaceBytes.allSatisfy({ $0 < 0x80 })
-        else {
+        guard let interfaceBytes = interfaceBytes(boundInterface) else {
             return nil
         }
 
@@ -340,20 +400,15 @@ enum TransparentProxyFlowMetadata {
             hostnameBytes = nil
         }
 
-        var flags = hasBoundInterfaceFlag
-        if endpoint != nil {
-            flags |= hasEndpointFlag
-        }
+        var flags = hasBoundInterfaceFlag | hasEndpointFlag
         if hostnameBytes != nil {
             flags |= hasHostnameFlag
         }
 
         var encoded = boundFlowMetadataMagic
         encoded.append(flags)
-        if let endpoint {
-            encoded.append(endpoint.family)
-            encoded.append(endpoint.address)
-        }
+        encoded.append(endpoint.family)
+        encoded.append(endpoint.address)
         if let hostnameBytes {
             encoded.append(UInt8(hostnameBytes.count))
             encoded.append(hostnameBytes)
@@ -365,5 +420,57 @@ enum TransparentProxyFlowMetadata {
             return nil
         }
         return encoded
+    }
+}
+
+/// The interface macOS chose for a flow before it reached XDial.
+///
+/// A bound socket carries its own binding. An unbound socket still went
+/// through the system routing table: a Tailnet, MagicDNS or split-VPN
+/// destination routes through that VPN's utun, not the default interface.
+/// Both are Underlay facts that Direct must keep; binding every unbound
+/// Direct socket to the default interface sends those destinations out the
+/// wrong link. Only Direct restores either kind, never another Line.
+enum FlowSystemInterface: Equatable {
+    /// No interface reported for an unbound flow: Direct keeps the
+    /// generation's default interface.
+    case none
+    case bound(String)
+    case routed(String)
+    /// A bound flow without a usable interface cannot be carried faithfully.
+    case invalid
+
+    init(isBound: Bool, interfaceName: String?) {
+        let name = interfaceName.flatMap {
+            Self.isCarriable($0) ? $0 : nil
+        }
+        switch (isBound, name) {
+        case let (true, name?):
+            self = .bound(name)
+        case (true, nil):
+            self = .invalid
+        case let (false, name?):
+            self = .routed(name)
+        case (false, nil):
+            self = .none
+        }
+    }
+
+    var name: String? {
+        switch self {
+        case let .bound(name), let .routed(name):
+            return name
+        case .none, .invalid:
+            return nil
+        }
+    }
+
+    /// Same bounds as the metadata envelope: a BSD interface name.
+    static func isCarriable(_ name: String) -> Bool {
+        let bytes = Data(name.utf8)
+        return !bytes.isEmpty
+            && bytes.count <= 15
+            && !bytes.contains(0)
+            && bytes.allSatisfy({ $0 < 0x80 })
     }
 }
